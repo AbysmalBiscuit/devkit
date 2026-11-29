@@ -1689,9 +1689,9 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "pabal"
-version = "0.3.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05fa9daec707e898d375ae7286e5b9d5c6fbb64e85eff2e1aaf0495dd2f97ba6"
+checksum = "e8bc68db3e69f2cec8818844427de7e2343ca1dbcd234d78dd6c045151d3b657"
 dependencies = [
  "ambassador",
  "clap",
