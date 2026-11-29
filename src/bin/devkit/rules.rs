@@ -826,9 +826,7 @@ fn context_cmd(args: ContextArgs) -> Result<()> {
     if hook.is_fork() {
         return Ok(());
     }
-    let Ok(cwd) = std::env::current_dir() else {
-        return Ok(());
-    };
+    let cwd = hook.cwd();
     let Some((settings, loaded)) = enabled_index(&Checkout::at(&cwd), &cwd) else {
         return Ok(());
     };

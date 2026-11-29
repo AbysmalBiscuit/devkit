@@ -74,6 +74,7 @@ Mechanics:
 - A permission change (`chmod`, `chown`, `chgrp`, `icacls`, `Set-Acl`, `Set-ItemProperty -Name IsReadOnly`, and the `chmod`/`chown` file APIs in Python and JavaScript) claims nothing. It is refused while another session holds a lock on the path or above it. A recursive one (`-R`, `/T`) or one on a glob is also refused by a lock anywhere under the directory.
 - A write to files no one can list but one directory bounds (a glob, a quoted loop variable over one, or `{}` from a `find` with one starting point) claims that directory. It is refused while another session, or one of your own sub-agents, holds a lock on, under, or above that directory. Such a bound at the checkout root, or outside any checkout, is an unresolved write.
 - Build tools and package managers are not treated as writers. `devrun task <name>` is not expanded, so a task that formats the tree goes unchecked.
-- Cursor and Antigravity get the command guard only; nothing their sessions write is claimed.
+- Cursor gets the command guard only; nothing its sessions write is claimed.
+- Antigravity sends no session-end event, so its session's locks release at a `Stop` with no background work left.
 
 What devkit cannot resolve follows `[harness] unresolved_writes`, `unsupported_language`, and `script_files` (`block`, `warn`, or `allow`); the defaults block the first two and allow script files. A refused unresolved write is fixed by making the target explicit, not by acquiring a lock.

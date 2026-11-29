@@ -102,6 +102,13 @@ impl Hook {
         self.payload.is_fork()
     }
 
+    /// The directory the session runs in. A harness that runs its hooks
+    /// elsewhere, as Antigravity runs a plugin's in the plugin's directory,
+    /// names it in the payload.
+    pub(crate) fn cwd(&self) -> PathBuf {
+        crate::hook::record::payload_cwd(&self.payload)
+    }
+
     /// The holder the rules this hook shows are recorded under.
     pub(crate) fn holder(&self) -> Option<Holder> {
         self.payload.holder().ok()
@@ -128,11 +135,9 @@ pub fn run(pins_only: bool, if_changed: bool, harness: Option<AnyHarness>) -> Re
         return Ok(());
     }
     let cursor = hook.cursor();
-    // A brief is context injection, never a gate: any failure (no cwd, no git,
-    // no config, unreadable registry) means no output, exit 0.
-    let Ok(cwd) = std::env::current_dir() else {
-        return Ok(());
-    };
+    // A brief is context injection, never a gate: any failure (no git, no
+    // config, unreadable registry) means no output, exit 0.
+    let cwd = hook.cwd();
     // One `git worktree list` for the whole brief: every helper below takes
     // this rather than asking git for the checkout root or the main worktree
     // again. It resolves lazily, so a brief switched off in config still
