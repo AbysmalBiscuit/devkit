@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.34](https://github.com/AbysmalBiscuit/devkit/compare/v0.14.33...v0.14.34) (2026-11-29)
+
+
+### Features
+
+* **hook:** support antigravity context and write claims ([#497](https://github.com/AbysmalBiscuit/devkit/issues/497)) ([7038d39](https://github.com/AbysmalBiscuit/devkit/commit/7038d39ce4a716eedf5758fc76a4b69f9c2852e9))
+
 ## [0.14.33](https://github.com/AbysmalBiscuit/devkit/compare/v0.14.32...v0.14.33) (2026-11-12)
 
 
