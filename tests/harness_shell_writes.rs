@@ -349,17 +349,25 @@ fn a_cursor_payload_never_claims() {
     assert!(rows(&e).is_empty());
 }
 
-/// Antigravity sends no session-end event, so a claim from its session would
-/// hold files until the TTL.
+/// Antigravity sends no session-end event, so its claims release at a `Stop`
+/// with no background work left, and a busy `Stop` keeps them.
 #[test]
-fn an_antigravity_payload_never_claims() {
+fn an_antigravity_session_claims_its_writes_until_a_fully_idle_stop() {
     let e = env(WRITES);
     let project = e.project.path().to_string_lossy();
+    let base = |event: &str| {
+        serde_json::json!({
+            "hookEventName": event,
+            "conversationId": "ag1",
+            "cwd": project,
+        })
+    };
     for tool_call in [
         serde_json::json!({"name": "run_command", "args": {"CommandLine": "echo x > a.txt", "Cwd": project}}),
-        serde_json::json!({"name": "write_to_file", "args": {"TargetFile": format!("{project}/b.txt")}}),
+        serde_json::json!({"name": "write_file", "args": {"Path": format!("{project}/b.txt"), "Content": "x"}}),
     ] {
-        let p = serde_json::json!({"conversationId": "ag1", "toolCall": tool_call});
+        let mut p = base("PreToolUse");
+        p["toolCall"] = tool_call;
         let out = devkit(
             &e,
             &["hook", "pre-tool-use", "--harness", "antigravity"],
@@ -373,7 +381,37 @@ fn an_antigravity_payload_never_claims() {
         );
         assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
     }
-    assert!(rows(&e).is_empty());
+    assert_eq!(rows(&e).len(), 2, "both writes are claimed: {:?}", rows(&e));
+
+    let mut busy = base("Stop");
+    busy["fullyIdle"] = false.into();
+    let out = devkit(
+        &e,
+        &["hook", "stop", "--harness", "antigravity"],
+        Some(&busy.to_string()),
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(rows(&e).len(), 2, "a busy stop keeps the claims");
+
+    let mut idle = base("Stop");
+    idle["fullyIdle"] = true.into();
+    let out = devkit(
+        &e,
+        &["hook", "stop", "--harness", "antigravity"],
+        Some(&idle.to_string()),
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(rows(&e).is_empty(), "a fully idle stop releases them");
 }
 
 /// A Grok payload, camelCase with the snake_case copies Grok adds.

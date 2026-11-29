@@ -120,18 +120,63 @@ fn every_cursor_tool_hook_keeps_a_matcher() {
     }
 }
 
-/// Antigravity's claims are off, so its tool hooks match the shell tool alone.
+/// Antigravity's `PreToolUse` guards the shell tool and claims each file write,
+/// under the names Antigravity 1.5 and earlier give its file tools.
 #[test]
-fn every_antigravity_tool_hook_matches_the_shell_tool() {
+fn antigravity_tool_hooks_match_the_shell_and_file_tools() {
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string("plugin/hooks.json").unwrap()).unwrap();
-    for (_, group) in v.as_object().unwrap() {
-        for event in ["PreToolUse", "PostToolUse"] {
-            for entry in group[event].as_array().into_iter().flatten() {
-                assert_eq!(entry["matcher"], "run_command", "{event}: {entry}");
-            }
-        }
-    }
+    let matcher = |event: &str| {
+        v["devkit"][event][0]["matcher"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        matcher("PreToolUse"),
+        "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content"
+    );
+    assert_eq!(matcher("PostToolUse"), "run_command");
+}
+
+/// Antigravity reads context from a `SessionStart` hook's `injectSteps`, so its
+/// sessions bootstrap the binaries and start with the brief and the rules.
+#[test]
+fn antigravity_session_start_bootstraps_and_injects_the_brief_and_the_rules() {
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string("plugin/hooks.json").unwrap()).unwrap();
+    let start: Vec<&str> = v["devkit"]["SessionStart"]
+        .as_array()
+        .expect("plugin/hooks.json wires SessionStart")
+        .iter()
+        .map(|h| h["command"].as_str().unwrap())
+        .collect();
+    assert_eq!(start, [
+        "./hooks/run-hook.cmd bootstrap-binaries",
+        "devkit brief --harness antigravity",
+        "devkit rules context --harness antigravity",
+        "devkit hook session-start --harness antigravity",
+    ]);
+}
+
+/// A fully idle `Stop` is where an Antigravity session's claims release, and
+/// `PreInvocation` is where a changed brief reaches it.
+#[test]
+fn antigravity_wires_stop_and_pre_invocation() {
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string("plugin/hooks.json").unwrap()).unwrap();
+    let commands = |event: &str| -> Vec<&str> {
+        v["devkit"][event]
+            .as_array()
+            .unwrap_or_else(|| panic!("plugin/hooks.json wires {event}"))
+            .iter()
+            .map(|h| h["command"].as_str().unwrap())
+            .collect()
+    };
+    assert_eq!(commands("Stop"), ["devkit hook stop --harness antigravity"]);
+    assert_eq!(commands("PreInvocation"), [
+        "devkit brief --if-changed --harness antigravity"
+    ]);
 }
 
 /// Grok reads the plugin root's `plugin.json` before `.claude-plugin/`, and
@@ -256,7 +301,7 @@ fn every_todo_context_line_names_its_harness_and_parses() {
 #[test]
 fn every_brief_and_rules_line_naming_a_harness_names_its_own_and_parses() {
     let exe = Path::new(env!("CARGO_BIN_EXE_devkit"));
-    for (f, name) in &MANIFESTS[..3] {
+    for (f, name) in &MANIFESTS {
         for c in commands(f).into_iter().filter(|c| {
             (c.starts_with("devkit brief") || c.starts_with("devkit rules context"))
                 && c.contains("--harness")
