@@ -174,6 +174,9 @@ pub fn run(cli: HookCli, options: Result<()>) -> Result<()> {
             {
                 print_envelope(&answer);
             }
+            if p.ends_session_holds() {
+                edit::release_session(p);
+            }
             record_in(p, cli.event, checkout, cwd);
             Ok(())
         }),

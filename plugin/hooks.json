@@ -1,9 +1,37 @@
 {
   "devkit": {
     "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./hooks/run-hook.cmd bootstrap-binaries",
+        "timeout": 300
+      },
+      {
+        "type": "command",
+        "command": "devkit brief --harness antigravity",
+        "timeout": 5
+      },
+      {
+        "type": "command",
+        "command": "devkit rules context --harness antigravity",
+        "timeout": 5
+      },
+      {
+        "type": "command",
+        "command": "devkit hook session-start --harness antigravity"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "devkit brief --if-changed --harness antigravity",
+        "timeout": 5
+      }
+    ],
     "PreToolUse": [
       {
-        "matcher": "run_command",
+        "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
         "hooks": [
           {
             "type": "command",
@@ -22,6 +50,12 @@
             "command": "devkit hook post-tool-use --harness antigravity"
           }
         ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "devkit hook stop --harness antigravity"
       }
     ]
   }

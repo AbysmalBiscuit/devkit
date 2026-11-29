@@ -71,13 +71,13 @@ Each manifest is a translation table with no logic in it. Every command carries 
 | `pre-tool-use` | `PreToolUse` | `PreToolUse` | `beforeShellExecution` | `PreToolUse` | `PreToolUse` |
 | `post-tool-use` | `PostToolUse` | `PostToolUse` | `postToolUse` | `PostToolUse` | `PostToolUse` |
 | `post-tool-use-failure` | `PostToolUseFailure` | | `postToolUseFailure` | | `PostToolUseFailure` |
-| `session-start` | `SessionStart` | `SessionStart` | `sessionStart` | | `SessionStart` |
+| `session-start` | `SessionStart` | `SessionStart` | `sessionStart` | `SessionStart` | `SessionStart` |
 | `session-end` | `SessionEnd` | `SessionEnd` | `sessionEnd` | | `SessionEnd` |
 | `subagent-start` | `SubagentStart` | `SubagentStart` | | | `SubagentStart` |
 | `subagent-stop` | `SubagentStop` | `SubagentStop` | `subagentStop` | | `SubagentStop` |
 | `permission-request` | `PermissionRequest` | `PermissionRequest` | | | |
 | `permission-denied` | `PermissionDenied` | | | | `PermissionDenied` |
-| `stop` | `Stop` | `Stop`, `Interrupt` | `stop` | | `Stop` |
+| `stop` | `Stop` | `Stop`, `Interrupt` | `stop` | `Stop` | `Stop` |
 | `stop-failure` | `StopFailure` | | | | `StopFailure` |
 | `pre-compact` | `PreCompact` | `PreCompact` | `preCompact` | | `PreCompact` |
 | `post-compact` | `PostCompact` | `PostCompact` | | | `PostCompact` |
@@ -98,7 +98,7 @@ Check the vendor before adding a verb rather than recalling it:
 
 Cursor reads a decision from the stdout of `preToolUse`, `subagentStart` and `beforeSubmitPrompt`, and devkit answers an allow with nothing. Empty stdout is a proven allow only on `beforeShellExecution`, so the guard rides that event, and the other three stay unwired until a captured Cursor payload shows silence is an allow there too. Cursor's `postToolUse` and `postToolUseFailure` match `Shell`, the calls the guard saw. Its Tab completions edit files through `afterTabFileEdit`, which is post-only, so a Tab edit cannot be lock-guarded; that gap is noted rather than solved. Cursor also runs hooks configured for Claude Code and sends them its own camelCase payload, so a Claude Code hook that receives one answers as Cursor.
 
-Antigravity leaves the event out of its payload, so the verb in the command names it. It sends no session-start or session-end event, so its sessions get no bootstrap, no brief, and no write claims, which nothing would release. Its `PreToolUse` and `PostToolUse` match `run_command`, the shell tool the guard reads.
+Antigravity before 1.5 leaves the event out of its payload, so the verb in the command names it. It sends `SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`, `PostInvocation` and `Stop`, and no session-end event. Its `SessionStart` runs the bootstrap, `devkit brief --harness antigravity`, `devkit rules context --harness antigravity` and `devkit hook session-start --harness antigravity`. Antigravity takes their context from `injectSteps` as a system message. It runs each plugin hook in the plugin directory, so the bootstrap command names its script by a relative path. Its `PreInvocation` runs `devkit brief --if-changed --harness antigravity`, so a brief that changed reaches the session before the next model call. Its `PreToolUse` matches `run_command` and its file tools, so the guard reads its commands and the write gate claims its writes. Its `PostToolUse` matches `run_command`. With no session-end event, its `Stop` releases the session's claims when the payload's `fullyIdle` is true. devkit has no todo list for Antigravity sessions.
 
 Grok has no manifest of its own. It runs the Claude Code manifest: from devkit's plugin when installed through Grok, and from the plugins and `settings.json` hooks Claude Code installed, matching Claude's tool names against its own (`Bash` covers `run_terminal_command`, `Edit` and `Write` cover `search_replace` and `write`). It sends those hooks its own camelCase payload, so a Claude Code hook that receives one answers as Grok, and its `SessionStart` source is `new`. Grok ignores `SessionStart` stdout and drops an allowing `UserPromptSubmit` hook's context, so the brief, the rules context and the todo context never reach a Grok session. Its todo list is still mirrored: Grok's `TodoWrite` alias matches `todo_write`, whose merging calls send only the items they change, so capture reads the whole list from the call's response. A Grok session's shell carries `GROK_SESSION_ID`, which `devkit todo` reads before the other harnesses' variables, since that shell inherits whatever launched Grok. A Grok subagent runs as a session of its own: it holds its claims under that session's id until its own `SessionEnd`, its todos land on that session's node rather than its parent's, and its stop gate fires `SubagentStop` under the same id, so its stop is held to its claims. Edits through `hashline_edit`, Grok's opt-in `hashline` file toolset, are not claimed.
 
@@ -171,7 +171,7 @@ Antigravity reads `plugin.json`, `hooks.json` and `mcp_config.json` from the plu
 agy plugin install "$(pwd)/plugin"
 ```
 
-Antigravity has no session-start hook to bootstrap from, so install `devkit` on `PATH` first.
+The `SessionStart` bootstrap installs the devkit binaries, as it does for the other harnesses.
 
 ## Grok
 

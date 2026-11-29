@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use pabal::{AnyHarness, AnyPayload, AnyView, Fields, Response, Tool};
+use pabal::{AddContext as _, AnyHarness, AnyPayload, AnyView, Fields, Response, Tool};
 use serde_json::Value;
 
 use super::HookEvent;
@@ -136,6 +136,13 @@ impl Payload {
         self.0.agent_id()
     }
 
+    /// Whether this `Stop` ends what the session holds. Antigravity sends no
+    /// session-end event, so its claims end at a turn with no background work
+    /// left, which it reports as `fullyIdle`.
+    pub fn ends_session_holds(&self) -> bool {
+        self.harness() == AnyHarness::Antigravity && self.raw()["fullyIdle"] == true
+    }
+
     /// A Claude Code turn that ended to wait on work it started: its
     /// `background_tasks` (shell, sub-agent, monitor and workflow tasks) or
     /// `session_crons` (scheduled wakeups) are non-empty, so the session
@@ -184,6 +191,9 @@ impl Payload {
             AnyView::SessionStart(v) => v.add_context(text),
             AnyView::SubagentStart(v) => v.add_context(text),
             AnyView::UserPromptSubmit(v) => v.add_context(text),
+            AnyView::Other(AnyPayload::Antigravity(p)) => {
+                p.pre_invocation().map(|v| v.add_context(text))
+            }
             _ => None,
         };
         response.map(|r| r.to_string())
