@@ -5,10 +5,11 @@
 //! reads the list, then each issue's blockers and parent.
 
 use anyhow::{Context, Result, bail};
-use devkit_config::{Assignee, GithubConfig, MatchRule, ProjectRef};
+use devkit_config::{Assignee, GithubConfig, MappedStatus, MatchRule, ProjectRef, StatusSource};
 use serde_json::Value;
 
 use super::{
+    github_issue_status::{self, field_missing, unavailable},
     github_status::{Board, board_fields, check, parse_board},
     tickets::{CloseReason, SyncedTicket, TicketStatus, in_closed_name},
 };
@@ -18,32 +19,60 @@ use crate::{
 };
 
 /// The board a sync reads statuses from: `[github] project` and its status
-/// field, `None` without a project.
+/// field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardRef {
     pub project: ProjectRef,
     pub field: String,
 }
 
-impl BoardRef {
-    pub fn of(github: &GithubConfig) -> Option<BoardRef> {
-        Some(BoardRef {
-            project: github.project.clone()?,
-            field: github.status_field().to_string(),
-        })
+/// Where a sync reads an open issue's status, as `[github] status_source`
+/// picks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusPlace {
+    /// The issue's item on `[github] project`.
+    Project(BoardRef),
+    /// `status_source = "project"` with no `[github] project` to read.
+    NoProject,
+    /// The issue's own status. `explicit` when the config names this source, so
+    /// a server without issue statuses is an error rather than no status.
+    Issue { explicit: bool },
+}
+
+impl StatusPlace {
+    pub fn of(github: &GithubConfig) -> StatusPlace {
+        match github.status_source() {
+            StatusSource::Project => match &github.project {
+                Some(project) => StatusPlace::Project(BoardRef {
+                    project: project.clone(),
+                    field: github.status_field().to_string(),
+                }),
+                None => StatusPlace::NoProject,
+            },
+            StatusSource::Issue => StatusPlace::Issue {
+                explicit: github.status_source.is_some(),
+            },
+        }
+    }
+
+    fn board(&self) -> Option<&BoardRef> {
+        match self {
+            StatusPlace::Project(board) => Some(board),
+            StatusPlace::NoProject | StatusPlace::Issue { .. } => None,
+        }
     }
 }
 
-/// The issue fields a sync reads, with the item on `board`'s project when
-/// there is one.
-fn issue_fields(board: Option<&BoardRef>) -> String {
-    let items = match board {
-        Some(b) => format!(
+/// The issue fields a sync reads, with the status `place` names.
+fn issue_fields(place: Option<&StatusPlace>) -> String {
+    let items = match place {
+        Some(StatusPlace::Project(b)) => format!(
             "projectItems(first: 100) {{ nodes {{ project {{ id }} \
              fieldValueByName(name: {f}) {{ ... on ProjectV2ItemFieldSingleSelectValue {{ name }} }} }} }}",
             f = Value::from(b.field.as_str()),
         ),
-        None => String::new(),
+        Some(StatusPlace::Issue { .. }) => github_issue_status::FIELDS.to_string(),
+        Some(StatusPlace::NoProject) | None => String::new(),
     };
     format!(
         "number title state stateReason \
@@ -52,8 +81,9 @@ fn issue_fields(board: Option<&BoardRef>) -> String {
     )
 }
 
-fn board_part(slug: &str, board: Option<&BoardRef>) -> String {
-    board
+fn board_part(slug: &str, place: Option<&StatusPlace>) -> String {
+    place
+        .and_then(StatusPlace::board)
         .map(|b| board_fields(slug, &b.project, &b.field))
         .unwrap_or_default()
 }
@@ -81,7 +111,7 @@ pub fn search_terms(slug: &str, rule: &MatchRule) -> Result<String> {
 pub fn search_query(
     slug: &str,
     terms: &str,
-    board: Option<&BoardRef>,
+    place: Option<&StatusPlace>,
     after: Option<&str>,
 ) -> String {
     let after = after
@@ -92,21 +122,21 @@ pub fn search_query(
          pageInfo {{ hasNextPage endCursor }}\n    \
          nodes {{ ... on Issue {{ {fields} }} }}\n  }}\n  {board}\n}}",
         q = Value::from(terms),
-        fields = issue_fields(board),
-        board = board_part(slug, board),
+        fields = issue_fields(place),
+        board = board_part(slug, place),
     )
 }
 
 /// The issues numbered `numbers`, one alias apiece.
-pub fn issues_query(slug: &str, numbers: &[u64], board: Option<&BoardRef>) -> String {
-    issues_query_in(slug, slug, numbers, board)
+pub fn issues_query(slug: &str, numbers: &[u64], place: Option<&StatusPlace>) -> String {
+    issues_query_in(slug, slug, numbers, place)
 }
 
-/// The issues numbered `numbers` of `repo`, with their items on the board
-/// of the issues repository `slug`.
-fn issues_query_in(repo: &str, slug: &str, numbers: &[u64], board: Option<&BoardRef>) -> String {
+/// The issues numbered `numbers` of `repo`, with their statuses read from
+/// `place` in the issues repository `slug`.
+fn issues_query_in(repo: &str, slug: &str, numbers: &[u64], place: Option<&StatusPlace>) -> String {
     let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
-    let fields = issue_fields(board);
+    let fields = issue_fields(place);
     let issues: Vec<String> = numbers
         .iter()
         .map(|n| format!("i{n}: issue(number: {n}) {{ {fields} }}"))
@@ -116,7 +146,7 @@ fn issues_query_in(repo: &str, slug: &str, numbers: &[u64], board: Option<&Board
         o = Value::from(owner),
         r = Value::from(name),
         issues = issues.join(" "),
-        board = board_part(slug, board),
+        board = board_part(slug, place),
     )
 }
 
@@ -161,26 +191,53 @@ fn close_reason(reason: Option<&str>) -> CloseReason {
     }
 }
 
+/// An open issue's status from its own `status` node, and the todo status
+/// that node maps to. Without a node the status is `Named("")`.
+fn own_status(issue: &Value) -> (TicketStatus, Option<MappedStatus>) {
+    match github_issue_status::read(issue) {
+        Some(status) => {
+            let mapped = status.todo_status();
+            (TicketStatus::Named(status.name), Some(mapped))
+        }
+        None => (TicketStatus::Named(String::new()), None),
+    }
+}
+
 /// One issue node of a [`search_query`] or [`issues_query`] response.
 /// `board` is the configured project, whose item holds an open issue's
-/// status; without one every open issue is `Named("")`.
+/// status; without one the status is the issue's own.
 pub fn parse_issue(v: &Value, slug: &str, board: Option<&Board>) -> Option<SyncedTicket> {
     let number = v["number"].as_u64()?;
-    let status = if v["state"].as_str() == Some("CLOSED") {
-        TicketStatus::Closed(close_reason(v["stateReason"].as_str()))
+    let (status, unmapped) = if v["state"].as_str() == Some("CLOSED") {
+        (
+            TicketStatus::Closed(close_reason(v["stateReason"].as_str())),
+            None,
+        )
     } else {
-        let option = board.and_then(|board| {
-            v.pointer("/projectItems/nodes")?
-                .as_array()?
-                .iter()
-                .find(|item| {
-                    item.pointer("/project/id").and_then(Value::as_str)
-                        == Some(board.project_id.as_str())
-                })?
-                .pointer("/fieldValueByName/name")?
-                .as_str()
-        });
-        TicketStatus::Named(option.unwrap_or_default().to_string())
+        match board {
+            Some(board) => {
+                let option = v.pointer("/projectItems/nodes").and_then(|nodes| {
+                    nodes
+                        .as_array()?
+                        .iter()
+                        .find(|item| {
+                            item.pointer("/project/id").and_then(Value::as_str)
+                                == Some(board.project_id.as_str())
+                        })?
+                        .pointer("/fieldValueByName/name")?
+                        .as_str()
+                });
+                (
+                    TicketStatus::Named(option.unwrap_or_default().to_string()),
+                    None,
+                )
+            }
+            None => own_status(v),
+        }
+    };
+    let closed_as = match (&status, board) {
+        (TicketStatus::Closed(_), None) => github_issue_status::read(v).map(|s| s.name),
+        _ => None,
     };
     let mut blocked_by: Vec<String> = v
         .pointer("/blockedBy/nodes")
@@ -196,6 +253,8 @@ pub fn parse_issue(v: &Value, slug: &str, board: Option<&Board>) -> Option<Synce
         title: v["title"].as_str().unwrap_or_default().to_string(),
         status,
         blocked_by,
+        unmapped,
+        closed_as,
         parent: v
             .get("parent")
             .filter(|p| !p.is_null())
@@ -203,18 +262,21 @@ pub fn parse_issue(v: &Value, slug: &str, board: Option<&Board>) -> Option<Synce
     })
 }
 
-/// The board in a response when a project is configured.
-fn board_in(resp: &Value, board: Option<&BoardRef>) -> Result<Option<Board>> {
-    board.map(|b| parse_board(resp, &b.field)).transpose()
+/// The board in a response when `place` reads a project.
+fn board_in(resp: &Value, place: Option<&StatusPlace>) -> Result<Option<Board>> {
+    place
+        .and_then(StatusPlace::board)
+        .map(|b| parse_board(resp, &b.field))
+        .transpose()
 }
 
 /// The issues on one [`search_query`] page and the cursor of the next.
 pub fn parse_search(
     resp: &Value,
     slug: &str,
-    board: Option<&BoardRef>,
+    place: Option<&StatusPlace>,
 ) -> Result<(Vec<SyncedTicket>, Option<String>)> {
-    let board = board_in(resp, board)?;
+    let board = board_in(resp, place)?;
     let search = resp
         .pointer("/data/search")
         .context("GitHub's issue search returned no results field")?;
@@ -237,9 +299,9 @@ pub fn parse_search(
 pub fn parse_issues(
     resp: &Value,
     slug: &str,
-    board: Option<&BoardRef>,
+    place: Option<&StatusPlace>,
 ) -> Result<Vec<SyncedTicket>> {
-    let board = board_in(resp, board)?;
+    let board = board_in(resp, place)?;
     let repo = resp
         .pointer("/data/repository")
         .filter(|r| !r.is_null())
@@ -266,7 +328,7 @@ pub fn status_names(board: Option<&Board>) -> Vec<String> {
 pub struct GithubTickets<'a> {
     pub repo: &'a Repo,
     pub api: &'a Api,
-    pub board: Option<BoardRef>,
+    pub place: Option<StatusPlace>,
 }
 
 impl GithubTickets<'_> {
@@ -276,14 +338,48 @@ impl GithubTickets<'_> {
         Ok(resp)
     }
 
+    fn place(&self) -> Result<Option<&StatusPlace>> {
+        match &self.place {
+            Some(StatusPlace::NoProject) => bail!(
+                "set [github] project to the Projects v2 project that holds the issues' status, which [github] status_source = \"project\" names"
+            ),
+            place => Ok(place.as_ref()),
+        }
+    }
+
+    /// Send the query `build` makes for `place`. A server without issue
+    /// statuses rejects a query that asks for them; then a default source has
+    /// none to read, so `place` becomes `None` and the query goes again without
+    /// them.
+    fn ask(
+        &self,
+        place: &mut Option<&StatusPlace>,
+        build: impl Fn(Option<&StatusPlace>) -> String,
+    ) -> Result<Value> {
+        match self.send(&build(*place)) {
+            Ok(resp) => Ok(resp),
+            Err(e) if field_missing(&e) => match *place {
+                Some(StatusPlace::Issue { explicit: false }) => {
+                    *place = None;
+                    self.send(&build(None))
+                }
+                Some(StatusPlace::Issue { explicit: true }) => {
+                    Err(e.context(unavailable(&self.repo.slug).to_string()))
+                }
+                Some(StatusPlace::Project(_) | StatusPlace::NoProject) | None => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
     /// Where GitHub refuses GraphQL, REST can read every field a sync needs
     /// but a project's status.
     fn rest_allowed(&self, refused: anyhow::Error) -> Result<()> {
-        match &self.board {
-            Some(_) => Err(refused.context(
+        match &self.place {
+            Some(StatusPlace::Project(_)) => Err(refused.context(
                 "reading [github] project statuses needs GitHub's GraphQL API, which refused",
             )),
-            None => Ok(()),
+            Some(StatusPlace::Issue { .. } | StatusPlace::NoProject) | None => Ok(()),
         }
     }
 
@@ -291,14 +387,17 @@ impl GithubTickets<'_> {
     /// each once.
     pub fn find(&self, rules: &[MatchRule], closed_names: &[String]) -> Result<Vec<SyncedTicket>> {
         let slug = &self.repo.slug;
+        let mut place = self.place()?;
         let mut found: Vec<SyncedTicket> = Vec::new();
         for rule in rules {
             let terms = search_terms(slug, rule)?;
             let mut after: Option<String> = None;
             loop {
-                let query = search_query(slug, &terms, self.board.as_ref(), after.as_deref());
-                let (page, next) = match self.send(&query) {
-                    Ok(resp) => parse_search(&resp, slug, self.board.as_ref())?,
+                let resp = self.ask(&mut place, |p| {
+                    search_query(slug, &terms, p, after.as_deref())
+                });
+                let (page, next) = match resp {
+                    Ok(resp) => parse_search(&resp, slug, place)?,
                     Err(e) if graphql_refused(&e) => {
                         self.rest_allowed(e)?;
                         (self.rest_find(rule)?, None)
@@ -323,6 +422,7 @@ impl GithubTickets<'_> {
     /// The issues `keys` name, in any repository, whatever their state. A
     /// key that names no issue is left out.
     pub fn read(&self, keys: &[String]) -> Result<Vec<SyncedTicket>> {
+        let place = self.place()?;
         let mut by_repo: std::collections::BTreeMap<String, Vec<u64>> = Default::default();
         for (repo, number) in keys
             .iter()
@@ -332,7 +432,7 @@ impl GithubTickets<'_> {
         }
         let mut out = Vec::new();
         for (repo, numbers) in by_repo {
-            out.extend(self.read_in(&repo, &numbers)?);
+            out.extend(self.read_in(&repo, &numbers, place)?);
         }
         out.retain(|t| keys.iter().any(|k| k.eq_ignore_ascii_case(&t.key)));
         Ok(out)
@@ -341,18 +441,26 @@ impl GithubTickets<'_> {
     /// The issues numbered `numbers` of `repo`. A repository other than the
     /// issues repository that GitHub does not find, deleted or out of the
     /// token's reach, has no issues.
-    fn read_in(&self, repo: &str, numbers: &[u64]) -> Result<Vec<SyncedTicket>> {
+    fn read_in(
+        &self,
+        repo: &str,
+        numbers: &[u64],
+        place: Option<&StatusPlace>,
+    ) -> Result<Vec<SyncedTicket>> {
         let foreign = !repo.eq_ignore_ascii_case(&self.repo.slug);
+        let mut place = place;
         let mut out = Vec::new();
         for chunk in numbers.chunks(50) {
-            let query = issues_query_in(repo, &self.repo.slug, chunk, self.board.as_ref());
-            match self.send(&query) {
+            let resp = self.ask(&mut place, |p| {
+                issues_query_in(repo, &self.repo.slug, chunk, p)
+            });
+            match resp {
                 Ok(resp)
                     if foreign && resp.pointer("/data/repository").is_none_or(Value::is_null) =>
                 {
                     return Ok(out);
                 }
-                Ok(resp) => out.extend(parse_issues(&resp, repo, self.board.as_ref())?),
+                Ok(resp) => out.extend(parse_issues(&resp, repo, place)?),
                 Err(e) if graphql_refused(&e) => {
                     self.rest_allowed(e)?;
                     out.extend(self.rest_read(repo, chunk)?);
@@ -363,14 +471,26 @@ impl GithubTickets<'_> {
         Ok(out)
     }
 
-    /// The status names the configured board offers, and `""`.
+    /// The status names the configured place offers, and `""`.
     pub fn status_names(&self) -> Result<Vec<String>> {
-        let Some(b) = &self.board else {
-            return Ok(status_names(None));
-        };
-        let query = super::github_status::board_query(&self.repo.slug, &b.project, &b.field);
-        let board = parse_board(&self.send(&query)?, &b.field)?;
-        Ok(status_names(Some(&board)))
+        match self.place()? {
+            Some(StatusPlace::Project(b)) => {
+                let query =
+                    super::github_status::board_query(&self.repo.slug, &b.project, &b.field);
+                let board = parse_board(&self.send(&query)?, &b.field)?;
+                Ok(status_names(Some(&board)))
+            }
+            Some(StatusPlace::Issue { explicit }) => {
+                let mut names = vec![String::new()];
+                if let Some(statuses) =
+                    github_issue_status::fetch(self.api, &self.repo.slug, *explicit)?
+                {
+                    names.extend(statuses.names().map(String::from));
+                }
+                Ok(names)
+            }
+            Some(StatusPlace::NoProject) | None => Ok(status_names(None)),
+        }
     }
 
     fn rest_find(&self, rule: &MatchRule) -> Result<Vec<SyncedTicket>> {
@@ -445,11 +565,25 @@ impl GithubTickets<'_> {
                 let (mut blocked_by, parent) = links?;
                 blocked_by.sort();
                 blocked_by.dedup();
-                let status = match v["state"].as_str() {
-                    Some("closed") => {
-                        TicketStatus::Closed(close_reason(v["state_reason"].as_str()))
+                let closed_as = match v["state"].as_str() {
+                    Some("closed") if !matches!(self.place, Some(StatusPlace::Project(_))) => {
+                        github_issue_status::read(v).map(|s| s.name)
                     }
-                    _ => TicketStatus::Named(String::new()),
+                    _ => None,
+                };
+                let (status, unmapped) = match v["state"].as_str() {
+                    Some("closed") => (
+                        TicketStatus::Closed(close_reason(v["state_reason"].as_str())),
+                        None,
+                    ),
+                    _ => {
+                        if matches!(self.place, Some(StatusPlace::Issue { explicit: true }))
+                            && v.get("status").is_none()
+                        {
+                            return Err(unavailable(slug));
+                        }
+                        own_status(v)
+                    }
                 };
                 Ok(SyncedTicket {
                     key: ticket_key(slug, v["number"].as_u64().unwrap_or_default()),
@@ -457,6 +591,8 @@ impl GithubTickets<'_> {
                     status,
                     blocked_by,
                     parent,
+                    unmapped,
+                    closed_as,
                 })
             })
             .collect()
@@ -491,14 +627,14 @@ mod tests {
 
     const SLUG: &str = "o/r";
 
-    fn board_ref() -> BoardRef {
-        BoardRef {
+    fn project_place() -> StatusPlace {
+        StatusPlace::Project(BoardRef {
             project: ProjectRef {
                 owner: None,
                 number: 3,
             },
             field: "Status".into(),
-        }
+        })
     }
 
     /// A board answer for project 3 with the options `names`.
@@ -540,8 +676,26 @@ mod tests {
         }})
     }
 
+    #[test]
+    fn the_project_place_asks_for_the_board_item_alone() {
+        assert_eq!(
+            issues_query(SLUG, &[65], Some(&project_place())),
+            r#"query {
+  repository(owner: "o", name: "r") { i65: issue(number: 65) { number title state stateReason parent { number repository { nameWithOwner } } blockedBy(first: 100) { nodes { number repository { nameWithOwner } } } projectItems(first: 100) { nodes { project { id } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } }
+  repositoryOwner(login: "o") {
+    ... on ProjectV2Owner {
+      projectV2(number: 3) {
+        id
+        field(name: "Status") { ... on ProjectV2SingleSelectField { id options { id name } } }
+      }
+    }
+  }
+}"#
+        );
+    }
+
     fn only(resp: &Value) -> SyncedTicket {
-        let (tickets, _) = parse_search(resp, SLUG, Some(&board_ref())).unwrap();
+        let (tickets, _) = parse_search(resp, SLUG, Some(&project_place())).unwrap();
         assert_eq!(tickets.len(), 1, "{tickets:?}");
         tickets.into_iter().next().unwrap()
     }
@@ -673,7 +827,7 @@ mod tests {
         let (_, next) = parse_search(
             &search(vec![issue(1, json!({}))], Some("c2")),
             SLUG,
-            Some(&board_ref()),
+            Some(&project_place()),
         )
         .unwrap();
         assert_eq!(next.as_deref(), Some("c2"));
@@ -685,13 +839,13 @@ mod tests {
             "repository": { "i65": issue(65, json!({})), "i99": null },
             "repositoryOwner": board(&["Todo"]),
         }});
-        let tickets = parse_issues(&resp, SLUG, Some(&board_ref())).unwrap();
+        let tickets = parse_issues(&resp, SLUG, Some(&project_place())).unwrap();
         assert_eq!(tickets.len(), 1);
         assert_eq!(tickets[0].key, "o/r#65");
         assert_eq!(key_number("O/R#65", SLUG), Some(65));
         assert_eq!(key_number("x/y#65", SLUG), None);
         assert_eq!(key_number("65", SLUG), None);
-        let query = issues_query(SLUG, &[65, 99], Some(&board_ref()));
+        let query = issues_query(SLUG, &[65, 99], Some(&project_place()));
         assert!(query.contains("i65: issue(number: 65)"), "{query}");
         assert!(query.contains("projectV2(number: 3)"), "{query}");
     }

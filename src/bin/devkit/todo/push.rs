@@ -273,26 +273,39 @@ pub(crate) fn push_status(
     }
     let writer = status::writer_for(tracker.kind(), &config.github, &selected.forge.repos)
         .with_context(unchanged)?;
-    // A close needs no `[github] project`, so a missing one only skips the
-    // event's move, and says so once the close has landed.
+    // A close does not need a status to move to, so a source that cannot move
+    // one only skips the event's move, and says so once the close has landed.
     let unmovable = match transition.and_then(|_| writer.can_move().err()) {
         Some(e) if closes.is_none() => return Err(e.context(unchanged())),
         unmovable => unmovable,
     };
-    let current = tracker
+    // Checked before the ticket is read, so a refusal comes before any write.
+    let covered = match (&unmovable, transition, closes) {
+        (None, Some(t), Some(reason)) => writer
+            .close_covers(reason, event, t)
+            .with_context(unchanged)?,
+        _ => false,
+    };
+    let ticket = tracker
         .tickets(std::slice::from_ref(key))
         .with_context(unchanged)?
         .into_iter()
         .find(|t| &t.key == key)
         .with_context(|| format!("{} has no ticket {key} it can read", tracker.kind()))
-        .with_context(unchanged)?
-        .status;
+        .with_context(unchanged)?;
+    let current = ticket.status;
     let baseline = todo
         .ticket
         .as_ref()
         .and_then(|t| t.synced_status.as_deref());
-    let StatusVerdict { verdict, writes } =
-        status_verdict(push.local, baseline, &current, transition, tracker.kind());
+    let StatusVerdict { verdict, writes } = status_verdict(
+        push.local,
+        baseline,
+        &current,
+        ticket.closed_as.as_deref(),
+        transition,
+        tracker.kind(),
+    );
     if let Verdict::Conflict { current, baseline } = &verdict {
         let values = format!(
             "tracker {current:?}, last synced {baseline:?}, local {}",
@@ -315,12 +328,20 @@ pub(crate) fn push_status(
             eprintln!("devkit todo: ticket {key} closed; [ticket.events.{event}] not moved: {e:#}");
         }
     }
-    if let (None, Some(t), Some(field)) = (&unmovable, transition, writes.field) {
-        let moved = match field {
-            FieldWrite::Set => status::set_status(&writer, key, event, &t.to),
-            FieldWrite::Move => writer.move_status(key, event, t),
+    let mut set_not_from = false;
+    if let (false, None, Some(t), Some(field)) = (covered, &unmovable, transition, writes.field) {
+        let outcome = match field {
+            FieldWrite::Set(reopen) => {
+                let reopen = if push.overwrite {
+                    status::Reopen::Always
+                } else {
+                    reopen
+                };
+                status::set_status(&writer, key, event, &t.to, reopen)
+            }
+            FieldWrite::Move => writer.move_status(key, event, t, status::Reopen::WhenNamed),
         };
-        moved.with_context(|| match writes.close {
+        let outcome = outcome.with_context(|| match writes.close {
             Some(_) => format!(
                 "ticket {key} closed, but its [ticket.events.{event}] move failed; todo {name} \
                  is unchanged. Rerun `devkit todo {} {key}` to finish the move; it needs no \
@@ -329,8 +350,15 @@ pub(crate) fn push_status(
             ),
             None => unchanged(),
         })?;
+        set_not_from =
+            matches!(field, FieldWrite::Set(_)) && matches!(outcome, status::Outcome::NotFrom(_));
     }
-    if verdict == Verdict::NoMove {
+    let not_from = if verdict == Verdict::NoMove {
+        !covered
+    } else {
+        set_not_from
+    };
+    if not_from {
         let now = status_name(&current);
         let moved = if writes.close.is_some() {
             "closed; its status"
@@ -342,7 +370,7 @@ pub(crate) fn push_status(
         );
     }
     store.apply_unfired(edit)?;
-    if let Some(synced_status) = writes.record {
+    if let Some(synced_status) = writes.record.filter(|_| !set_not_from) {
         store.apply(&Edit::RecordSync {
             id: todo.id.clone(),
             synced_status,

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::{
     linear::{parse_id, post_graphql},
-    status::{Outcome, StatusWriter, Statuses, apply},
+    status::{Outcome, Reopen, Standing, StatusWriter, Statuses, apply},
     tickets::CloseReason,
 };
 
@@ -85,14 +85,30 @@ impl LinearWriter {
 }
 
 impl StatusWriter for LinearWriter {
-    fn move_status(&self, id: &str, event: IssueEvent, t: &EventTransition) -> Result<Outcome> {
+    fn move_status(
+        &self,
+        id: &str,
+        event: IssueEvent,
+        t: &EventTransition,
+        reopen: Reopen,
+    ) -> Result<Outcome> {
         let read = self.read(id)?;
         let current = Some(read.current.clone()).filter(|c| !c.is_empty());
-        apply(event, t, current, |to| self.write(id, &read, to))
+        apply(event, t, Standing::open(current), reopen, |to| {
+            self.write(id, &read, to)
+        })
     }
 
     fn can_move(&self) -> Result<()> {
         Ok(())
+    }
+
+    fn check_events(&self, _: &[(IssueEvent, &EventTransition)]) -> Result<()> {
+        Ok(())
+    }
+
+    fn close_covers(&self, _: CloseReason, _: IssueEvent, _: &EventTransition) -> Result<bool> {
+        Ok(false)
     }
 
     fn close(&self, id: &str, _: CloseReason) -> Result<()> {

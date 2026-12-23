@@ -179,7 +179,11 @@ fn github_without_a_project_is_an_error_naming_the_key() {
         "{}",
         stderr(&out)
     );
-    assert!(gh.calls().is_empty(), "{}", gh.calls());
+    let calls = gh.calls().to_string();
+    assert!(
+        !calls.contains("PATCH") && !calls.contains("graphql"),
+        "no write expected: {calls}"
+    );
 }
 
 #[test]

@@ -1091,9 +1091,8 @@ pub struct LinearConfig {
 }
 
 /// Which GitHub repository holds this project's issues, for the GitHub
-/// tracker, and which Projects v2 project holds their status for
-/// `[ticket.events]`. The repository pull requests go to is `[forge] repo`,
-/// since a project on any forge has one.
+/// tracker, and where their status is kept. The repository pull requests go
+/// to is `[forge] repo`, since a project on any forge has one.
 ///
 /// Unknown keys are refused: a misspelled `issue_repo` ignored would default
 /// from `origin` and query another repository's issues.
@@ -1124,14 +1123,21 @@ pub struct GithubConfig {
     #[schemars(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_repo: Option<String>,
-    /// The Projects v2 project whose single-select field holds the issues'
+    /// The Projects v2 project whose single-select field can hold the issues'
     /// status, which `[ticket.events]` moves under the GitHub tracker:
-    /// `"owner/N"`, or a bare `N` owned by `issues_repo`'s owner. Without it,
-    /// a GitHub tracker's events fail naming this key.
+    /// `"owner/N"`, or a bare `N` owned by `issues_repo`'s owner. Whether it
+    /// holds the status is `status_source`'s to say.
     pub project: Option<ProjectRef>,
     /// The single-select field on `project` that holds the status. `Status`
     /// when unset.
     pub status_field: Option<String>,
+    /// Where an issue's status is kept, for `[ticket.sync]`, `[ticket.events]`,
+    /// todo pushes and `devkit doctor`: `"issue"` is the issue's own status,
+    /// and `"project"` is `status_field` on `project`. Unset, it is `"project"`
+    /// when `project` is set and `"issue"` when not. devkit reads and writes
+    /// this one alone, and never falls back to the other. `project` still
+    /// holds the other project fields under either.
+    pub status_source: Option<StatusSource>,
     /// Skip GitHub's GraphQL API. A call with a REST path goes straight to
     /// it, one request per item where GraphQL would batch them; one with
     /// none, such as `pr list`, fails naming this key. Unset, devkit tries
@@ -1146,6 +1152,26 @@ impl GithubConfig {
     pub fn status_field(&self) -> &str {
         self.status_field.as_deref().unwrap_or("Status")
     }
+
+    /// `status_source`, or when unset `Project` with a `project` and `Issue`
+    /// without.
+    pub fn status_source(&self) -> StatusSource {
+        self.status_source.unwrap_or(if self.project.is_some() {
+            StatusSource::Project
+        } else {
+            StatusSource::Issue
+        })
+    }
+}
+
+/// Where a GitHub issue's status is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusSource {
+    /// The issue's own status, from GitHub's issue statuses.
+    Issue,
+    /// The single-select field `status_field` on `project`.
+    Project,
 }
 
 /// A GitHub Projects v2 project: its number, and its owner when that is not
@@ -1248,10 +1274,10 @@ impl std::fmt::Display for IssueEvent {
 }
 
 /// The `[ticket]` table, also read under its old name `[issue]`. Each event
-/// moves the ticket's status (a Linear state, or `[github] status_field`) from
-/// a `from` status to `to`; an event with no table does nothing. The statuses
-/// name one board, so keep the events in the repository's `devkit.toml`: tables
-/// merge key by key across layers.
+/// moves the ticket's status (a Linear state, or on GitHub the one
+/// `[github] status_source` names) from a `from` status to `to`; an event with
+/// no table does nothing. The statuses name one board, so keep the events in
+/// the repository's `devkit.toml`: tables merge key by key across layers.
 ///
 /// ```
 /// # use devkit_config::{Config, IssueEvent, ProjectRef};
@@ -1344,13 +1370,14 @@ pub struct TicketSyncConfig {
     pub rules: Vec<MatchRule>,
     /// Each tracker status name and the todo status it maps to. Names match
     /// case-insensitively, ignoring surrounding whitespace. `""` names an
-    /// open GitHub issue with no `[github] status_field` value: one outside
-    /// `[github] project`, or every open issue without one. A closed GitHub
-    /// issue maps by its close reason instead: completed, or cancelled when
-    /// closed as not planned or as a duplicate. A synced ticket in a status
-    /// this map does not name, two names here that match each other, or a
-    /// name here no tracker status has (on Linear, no team's), fails the
-    /// sync naming it, and nothing is written.
+    /// open GitHub issue with no status in `[github] status_source`. A closed
+    /// GitHub issue maps by its close reason instead: completed, or cancelled
+    /// when closed as not planned or as a duplicate. A GitHub issue's own
+    /// status that this map does not name follows its category: pending for
+    /// backlog and planned, in progress for started. Any other synced ticket
+    /// in a status this map does not name, two names here that match each
+    /// other, or a name here no tracker status has (on Linear, no team's),
+    /// fails the sync naming it, and nothing is written.
     pub statuses: std::collections::BTreeMap<String, MappedStatus>,
     /// How old, in seconds, the repository's last ticket sync may be before
     /// `devkit todo list`, `plan`, `ready` or a hook's todo injection starts
@@ -1570,15 +1597,17 @@ impl TicketEventsConfig {
 #[derive(Debug, Clone, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventTransition {
-    /// The statuses the issue may move from. `*` matches any status, and the
-    /// empty string matches an issue with no status (on GitHub, one outside
-    /// `[github] project` or with the field unset). Names match
-    /// case-insensitively, ignoring surrounding whitespace. `["*"]` when
+    /// The statuses the issue may move from. `*` matches any status, but never
+    /// a closed GitHub issue's own status, so only a `from` that names that
+    /// status reopens the issue. The empty string matches an issue with no
+    /// status (on GitHub, one with none in `[github] status_source`). Names
+    /// match case-insensitively, ignoring surrounding whitespace. `["*"]` when
     /// unset.
     #[serde(default = "any_status")]
     pub from: Vec<String>,
     /// The status the issue moves to, matched like `from`. An issue already
-    /// there is left alone, whatever `from` says.
+    /// there is left alone, whatever `from` says. GitHub's own `Duplicate`
+    /// status needs the original issue, so it cannot be a `to`.
     pub to: String,
 }
 
@@ -6097,6 +6126,19 @@ steps = [
         assert_eq!(n.github.status_field(), "Status");
         let f = Config::parse("[github]\nstatus_field = \"Stage\"\n").unwrap();
         assert_eq!(f.github.status_field(), "Stage");
+    }
+
+    #[test]
+    fn the_status_source_defaults_by_project() {
+        let unset = Config::parse("[github]\n").unwrap();
+        assert_eq!(unset.github.status_source(), StatusSource::Issue);
+        let with_project = Config::parse("[github]\nproject = 3\n").unwrap();
+        assert_eq!(with_project.github.status_source(), StatusSource::Project);
+        let issue = Config::parse("[github]\nproject = 3\nstatus_source = \"issue\"\n").unwrap();
+        assert_eq!(issue.github.status_source(), StatusSource::Issue);
+        let project = Config::parse("[github]\nstatus_source = \"project\"\n").unwrap();
+        assert_eq!(project.github.status_source(), StatusSource::Project);
+        assert!(Config::parse("[github]\nstatus_source = \"both\"\n").is_err());
     }
 
     #[test]
