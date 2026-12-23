@@ -39,7 +39,7 @@ impl TokenSource {
         };
         let owner = whose.rsplit('/').next().unwrap_or(whose);
         e.context(format!(
-            "GitHub denied the token stored for {whose}; `devkit auth github --token <token> \
+            "GitHub denied the token stored for {whose}; `devkit auth github --token - \
              --owner {owner}` replaces it"
         ))
     }

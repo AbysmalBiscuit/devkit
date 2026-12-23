@@ -111,7 +111,7 @@ impl Api {
     pub fn token_hint(&self) -> String {
         let [a, b] = token_vars(&self.host);
         format!(
-            "set {a}/{b}, run `devkit auth github --token <token>`, or run `gh auth login --hostname {}`",
+            "set {a}/{b}, run `devkit auth github --token -`, or run `gh auth login --hostname {}`",
             self.host
         )
     }

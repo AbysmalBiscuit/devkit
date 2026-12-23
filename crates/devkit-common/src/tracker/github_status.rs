@@ -171,7 +171,7 @@ pub fn scope_remedy(source: TokenSource) -> anyhow::Error {
         TokenSource::Stored(whose) => {
             let owner = whose.rsplit('/').next().unwrap_or(whose);
             anyhow!(
-                "the GitHub token stored for {whose} cannot use projects; store one that can with `devkit auth github --token <token> --owner {owner}`"
+                "the GitHub token stored for {whose} cannot use projects; store one that can with `devkit auth github --token - --owner {owner}`"
             )
         }
         TokenSource::Gh | TokenSource::None => {

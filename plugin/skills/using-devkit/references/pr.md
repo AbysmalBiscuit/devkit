@@ -194,7 +194,7 @@ Credentials resolve per forge, from the environment first and then `secrets.toml
 
 | Forge | Token | Writes go through |
 |---|---|---|
-| GitHub | `GH_TOKEN`/`GITHUB_TOKEN` for github.com, `GH_ENTERPRISE_TOKEN`/`GITHUB_ENTERPRISE_TOKEN` for another host, the token stored for the repository's owner (`devkit auth github --token`), then `gh auth token --hostname <host>` | `gh`, which also serves every read when no token resolves |
+| GitHub | `GH_TOKEN`/`GITHUB_TOKEN` for github.com, `GH_ENTERPRISE_TOKEN`/`GITHUB_ENTERPRISE_TOKEN` for another host, the token stored for the repository's owner (`devkit auth github --token -`), then `gh auth token --hostname <host>` | `gh`, which also serves every read when no token resolves |
 | GitLab | `GITLAB_TOKEN` | the REST API |
 | Forgejo | `FORGEJO_TOKEN`, then `GITEA_TOKEN` | the REST API |
 

@@ -157,7 +157,7 @@ pub fn run(args: DashboardArgs) -> Result<()> {
             let hint = match kind {
                 devkit_common::tracker::TrackerKind::Linear => "set LINEAR_API_KEY",
                 devkit_common::tracker::TrackerKind::Github => {
-                    "set GH_TOKEN/GITHUB_TOKEN, run `devkit auth github --token <token>`, \
+                    "set GH_TOKEN/GITHUB_TOKEN, run `devkit auth github --token -`, \
                      or run `gh auth login`"
                 }
                 devkit_common::tracker::TrackerKind::None => "set [tracker] kind",

@@ -3,7 +3,7 @@
 ```sh
 devkit auth <linear|slack> [--token <value>]   # validate + store a credential
 devkit auth github                             # report the GitHub identity devkit would use
-devkit auth github --token <value> [--owner <owner>]   # validate + store a token for one owner
+devkit auth github --token - [--owner <owner>]   # validate + store a token for one owner
 devkit doctor [--json]                         # check configured credentials + diagnostics
 devkit brief [--pins-only|--if-changed]        # compact project brief
 devkit schema                                  # JSON Schema for devkit.toml, to stdout
@@ -24,9 +24,9 @@ One row per credential (source `env`/`file`/`unset`, and live validity), plus a 
 
 For a repository devkit takes the first token it finds: `GH_TOKEN`, `GITHUB_TOKEN`, the token stored for that host and owner, then `gh auth token`. On a project whose `[forge]` is a GitHub Enterprise host, the command works on that host, and the variables are `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN`.
 
-With no token and no flag, the command prints the identity behind the token devkit would send, names its source, then lists `gh`'s own accounts below. Those two can differ, and the token's identity is the one devkit uses. When the issues repository and the pull request repository resolve different tokens, it prints one identity for each.
+With no `--token` and no `--owner`, the command prints the identity behind the token devkit would send, names its source, then lists `gh`'s own accounts below. Those two can differ, and the token's identity is the one devkit uses. When the issues repository and the pull request repository resolve different tokens, it prints one identity for each. It never reads standard input.
 
-With `--token`, or a token on standard input, the command checks the token against GitHub and stores it in `secrets.toml` for the owner of the project's repository. `--owner` names another owner. A token GitHub refuses is not stored. A fine-grained token covers one owner, so store one for each owner. devkit never sends a stored token to another host or for another owner's repository. Every `gh` command devkit runs for a repository gets that repository's stored token. Requests about `[github] project` carry the token of the project's owner, which must also see the issue, so a private issue of another owner has no readable status.
+With `--token -`, the command reads the token from standard input, or prompts without echo on a terminal. With `--token <value>`, it uses the value given. With `--owner` and no `--token`, it prompts on a terminal, and elsewhere it fails at once and names `--token -`. The command then checks the token against GitHub and stores it in `secrets.toml` for the owner of the project's repository. `--owner` names another owner. A token GitHub refuses is not stored. A fine-grained token covers one owner, so store one for each owner. devkit never sends a stored token to another host or for another owner's repository. Every `gh` command devkit runs for a repository gets that repository's stored token. Requests about `[github] project` carry the token of the project's owner, which must also see the issue, so a private issue of another owner has no readable status.
 
 A stored token limits what devkit itself can do. It does not contain an agent that runs as the same user, because that agent can still run `gh auth token`.
 

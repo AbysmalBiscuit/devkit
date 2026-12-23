@@ -123,26 +123,29 @@ fn hint(provider: Provider) -> &'static str {
 fn github(token: Option<String>, owner: Option<String>) -> Result<()> {
     match github_token(token, owner.is_some())? {
         Some(token) => store_github(&token, owner),
-        None if owner.is_some() => anyhow::bail!("no token given"),
         None => report_github(),
     }
 }
 
-/// The GitHub token to store: the flag, else the token on standard input, else
-/// a prompt when an owner is named and standard input is a terminal.
+/// The GitHub token to store: `-` reads standard input or prompts on a
+/// terminal, another flag value is the token, and an owner without a flag
+/// prompts on a terminal. With neither a flag nor an owner there is no token to
+/// store.
 fn github_token(flag: Option<String>, owner_given: bool) -> Result<Option<String>> {
-    if let Some(flag) = flag {
-        let token = flag.trim().to_string();
-        anyhow::ensure!(!token.is_empty(), "no token given");
-        return Ok(Some(token));
-    }
-    if let Some(piped) = piped_stdin()?.filter(|t| !t.is_empty()) {
-        return Ok(Some(piped));
-    }
-    if owner_given && std::io::stdin().is_terminal() {
-        return Ok(Some(prompt_token(Provider::Github)?).filter(|t| !t.is_empty()));
-    }
-    Ok(None)
+    let token = match flag.as_deref().map(str::trim) {
+        Some("-") => match piped_stdin()? {
+            Some(piped) => piped,
+            None => prompt_token(Provider::Github)?,
+        },
+        Some(token) => token.to_string(),
+        None if owner_given && std::io::stdin().is_terminal() => prompt_token(Provider::Github)?,
+        None if owner_given => {
+            anyhow::bail!("no token given: pass `--token -` to read one from standard input")
+        }
+        None => return Ok(None),
+    };
+    anyhow::ensure!(!token.is_empty(), "no token given");
+    Ok(Some(token))
 }
 
 /// One `gh` account on one host, as `gh auth status --json hosts` reports it.
@@ -195,7 +198,7 @@ fn github_report(identities: &[(TokenSource, Result<String, String>)], hosts: &[
             (TokenSource::None, _) => {
                 out.push_str("✗ github: no token found\n");
                 out.push_str("  set GH_TOKEN or GITHUB_TOKEN, or run: gh auth login\n");
-                out.push_str("  or run: devkit auth github --token <token>\n");
+                out.push_str("  or run: devkit auth github --token -\n");
             }
             (source, Ok(login)) => {
                 out.push_str(&format!(
@@ -403,7 +406,7 @@ mod tests {
             out.contains("GH_TOKEN") && out.contains("GITHUB_TOKEN"),
             "{out}"
         );
-        assert!(out.contains("devkit auth github --token <token>"), "{out}");
+        assert!(out.contains("devkit auth github --token -"), "{out}");
     }
 
     #[test]

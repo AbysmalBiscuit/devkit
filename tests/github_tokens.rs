@@ -5,13 +5,16 @@
 mod ghfake;
 
 use std::{
-    io::Write,
-    process::{Output, Stdio},
+    io::{ErrorKind, Write},
+    process::{Child, Output, Stdio},
+    time::{Duration, Instant},
 };
 
 use devkit_common::http::stub::{self, Route, Stub};
 
 const API_ENV: &str = "DEVKIT_TEST_GITHUB_API";
+const STDIN_DEADLINE: Duration = Duration::from_secs(20);
+const STDIN_POLL: Duration = Duration::from_millis(20);
 const REQUIRE_REVIEWER: &str = "require_pr_reviewer = true";
 const GRAPHQL_REFUSED: &str = r#"{"message":"GitHub GraphQL is not available"}"#;
 const ACME_APP: &str = "\n[forge]\nkind = \"github\"\nrepo = \"acme/app\"\n\n[github]\nissues_repo = \"track/issues\"\nstatus_source = \"issue\"\n\n[tracker]\nkind = \"github\"\n\n[ticket.events.start]\nto = \"In progress\"\n";
@@ -55,7 +58,7 @@ fn a_token_on_standard_input_is_stored() {
     let api = ok_user();
     let out = run_with_stdin(
         &fake,
-        &["auth", "github"],
+        &["auth", "github", "--token", "-"],
         &[(API_ENV, &api.url())],
         "tok-o\n",
     );
@@ -75,6 +78,90 @@ fn a_token_on_standard_input_is_stored() {
     assert!(
         !output.contains("tok-o"),
         "the token must not be printed: {output}"
+    );
+}
+
+#[test]
+fn an_open_standard_input_does_not_hold_the_report() {
+    let fake = ghfake::Fake::without_pr("");
+    fake.store_github_token("github.com", "o", "tok-stored");
+    let api = ok_user();
+    let out = run_with_open_stdin(&fake, &["auth", "github"], &[(API_ENV, &api.url())]);
+    let output = text(&out);
+
+    assert!(
+        out.status.success(),
+        "the stored token must verify: {output}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("me") && stdout.contains("github.com/o"),
+        "stdout must name the login and the host and owner: {output}"
+    );
+}
+
+#[test]
+fn text_on_standard_input_without_the_flag_is_not_a_token() {
+    let fake = ghfake::Fake::without_pr("");
+    fake.store_github_token("github.com", "o", "tok-stored");
+    let before = std::fs::read_to_string(fake.secrets_file()).expect("read secrets file");
+    let api = ok_user();
+    let out = run_with_stdin(
+        &fake,
+        &["auth", "github"],
+        &[(API_ENV, &api.url())],
+        "unrelated line\n",
+    );
+    let output = text(&out);
+
+    for r in api.requests() {
+        assert!(
+            !r.header("Authorization")
+                .unwrap_or_default()
+                .contains("unrelated"),
+            "{} must not carry the stdin text: {output}",
+            r.path
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(fake.secrets_file()).expect("read secrets file"),
+        before,
+        "text on standard input must leave the secrets file unchanged: {output}"
+    );
+    assert!(
+        !output.contains("unrelated"),
+        "the stdin text must not be printed: {output}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("me") && stdout.contains("github.com/o"),
+        "the stored token's identity must be reported: {output}"
+    );
+}
+
+#[test]
+fn an_owner_without_a_token_fails_at_once_off_a_terminal() {
+    let fake = ghfake::Fake::without_pr("");
+    let api = ok_user();
+    let out = run_with_open_stdin(&fake, &["auth", "github", "--owner", "acme"], &[(
+        API_ENV,
+        &api.url(),
+    )]);
+    let output = text(&out);
+
+    assert!(!out.status.success(), "no token must fail: {output}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--token -"),
+        "stderr must name the flag that reads a token from standard input: {output}"
+    );
+    assert!(
+        api.requests().is_empty(),
+        "no request may be sent without a token: {output}"
+    );
+    assert!(
+        !fake.secrets_file().exists(),
+        "no secrets file may be created without a token: {output}"
     );
 }
 
@@ -607,9 +694,8 @@ fn text(out: &Output) -> String {
     )
 }
 
-fn run_with_stdin(fake: &ghfake::Fake, args: &[&str], env: &[(&str, &str)], stdin: &str) -> Output {
-    let mut child = fake
-        .devkit_cmd()
+fn spawn_piped(fake: &ghfake::Fake, args: &[&str], env: &[(&str, &str)]) -> Child {
+    fake.devkit_cmd()
         .current_dir(fake.project())
         .args(args)
         .envs(env.iter().copied())
@@ -617,12 +703,41 @@ fn run_with_stdin(fake: &ghfake::Fake, args: &[&str], env: &[(&str, &str)], stdi
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn devkit");
-    child
+        .expect("spawn devkit")
+}
+
+fn run_with_stdin(fake: &ghfake::Fake, args: &[&str], env: &[(&str, &str)], stdin: &str) -> Output {
+    let mut child = spawn_piped(fake, args, env);
+    match child
         .stdin
         .take()
         .expect("piped stdin")
         .write_all(stdin.as_bytes())
-        .expect("write stdin");
+    {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => {}
+        Err(e) => panic!("write stdin: {e}"),
+    }
     child.wait_with_output().expect("wait for devkit")
+}
+
+/// Runs devkit with its standard input held open, as an idle pipe is, and
+/// fails the test if it has not exited by [`STDIN_DEADLINE`].
+fn run_with_open_stdin(fake: &ghfake::Fake, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut child = spawn_piped(fake, args, env);
+    let stdin = child.stdin.take().expect("piped stdin");
+    let deadline = Instant::now() + STDIN_DEADLINE;
+    while child.try_wait().expect("poll devkit").is_none() {
+        if Instant::now() >= deadline {
+            child.kill().expect("kill devkit");
+            child.wait().expect("reap devkit");
+            panic!(
+                "devkit {args:?} waited for standard input past {STDIN_DEADLINE:?}; it must not read standard input without --token -"
+            );
+        }
+        std::thread::sleep(STDIN_POLL);
+    }
+    let out = child.wait_with_output().expect("collect devkit output");
+    drop(stdin);
+    out
 }
