@@ -295,9 +295,12 @@ fn done_pushes_without_graphql() {
     assert_eq!(s.todo_for("o/r#65").status.kind(), StatusKind::Completed);
 }
 
-#[test]
-fn an_overwriting_start_reopens_a_closed_issue() {
-    let s = pushing("\n[ticket.events.todo_start]\nto = \"In progress\"\n");
+/// Syncs issue 65, closed as completed, with `from` as the line in
+/// `[ticket.events.todo_start]`.
+fn closed_at_done(from: &str) -> Synced {
+    let s = pushing(&format!(
+        "\n[ticket.events.todo_start]\n{from}to = \"In progress\"\n"
+    ));
     let mut closed = issue_json(
         65,
         json!({"name": "Done", "category": {"key": "completed", "state": "CLOSED"}}),
@@ -320,10 +323,43 @@ fn an_overwriting_start_reopens_a_closed_issue() {
         &s,
         r#"{"number":65,"state":"open","status":{"id":4,"name":"In progress","category":"started"}}"#,
     );
+    s
+}
+
+#[test]
+fn an_overwriting_start_reopens_a_closed_issue() {
+    let s = closed_at_done("");
     let out = s.devkit(
         &["todo", "start", "--overwrite-tracker", &ticket_id(&s)],
         &AGENT,
     );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let writes = patches(&s);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert!(writes[0].contains("-f status=In progress"), "{writes:?}");
+}
+
+#[test]
+fn a_plain_start_leaves_a_closed_issue_closed() {
+    let s = closed_at_done("");
+    let out = s.devkit(&["todo", "start", &ticket_id(&s)], &AGENT);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(patches(&s).is_empty(), "{:?}", s.calls());
+    assert!(
+        stderr(&out).contains("not in [ticket.events.todo_start] from"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        synced_status(&s, "o/r#65").as_deref(),
+        Some("closed:completed")
+    );
+}
+
+#[test]
+fn a_start_from_the_closed_status_reopens_it() {
+    let s = closed_at_done("from = [\"closed:completed\"]\n");
+    let out = s.devkit(&["todo", "start", &ticket_id(&s)], &AGENT);
     assert!(out.status.success(), "{}", stderr(&out));
     let writes = patches(&s);
     assert_eq!(writes.len(), 1, "{writes:?}");

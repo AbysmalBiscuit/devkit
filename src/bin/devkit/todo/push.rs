@@ -322,12 +322,20 @@ pub(crate) fn push_status(
             eprintln!("devkit todo: ticket {key} closed; [ticket.events.{event}] not moved: {e:#}");
         }
     }
+    let mut set_not_from = false;
     if let (false, None, Some(t), Some(field)) = (covered, &unmovable, transition, writes.field) {
-        let moved = match field {
-            FieldWrite::Set => status::set_status(&writer, key, event, &t.to),
+        let outcome = match field {
+            FieldWrite::Set(reopen) => {
+                let reopen = if push.overwrite {
+                    status::Reopen::Always
+                } else {
+                    reopen
+                };
+                status::set_status(&writer, key, event, &t.to, reopen)
+            }
             FieldWrite::Move => writer.move_status(key, event, t, status::Reopen::WhenNamed),
         };
-        moved.with_context(|| match writes.close {
+        let outcome = outcome.with_context(|| match writes.close {
             Some(_) => format!(
                 "ticket {key} closed, but its [ticket.events.{event}] move failed; todo {name} \
                  is unchanged. Rerun `devkit todo {} {key}` to finish the move; it needs no \
@@ -336,8 +344,15 @@ pub(crate) fn push_status(
             ),
             None => unchanged(),
         })?;
+        set_not_from =
+            matches!(field, FieldWrite::Set(_)) && matches!(outcome, status::Outcome::NotFrom(_));
     }
-    if verdict == Verdict::NoMove {
+    let not_from = if verdict == Verdict::NoMove {
+        !covered
+    } else {
+        set_not_from
+    };
+    if not_from {
         let now = status_name(&current);
         let moved = if writes.close.is_some() {
             "closed; its status"
@@ -349,7 +364,7 @@ pub(crate) fn push_status(
         );
     }
     store.apply_unfired(edit)?;
-    if let Some(synced_status) = writes.record {
+    if let Some(synced_status) = writes.record.filter(|_| !set_not_from) {
         store.apply(&Edit::RecordSync {
             id: todo.id.clone(),
             synced_status,

@@ -115,18 +115,20 @@ pub fn apply(
 }
 
 /// Move the issue to `to` from whatever status it is in, as `event` fires:
-/// for a push, whose own check of the tracker already allowed the move.
+/// for a push, whose own check of the tracker already allowed the move. A
+/// closed issue moves only when `reopen` is [`Reopen::Always`].
 pub fn set_status(
     writer: &impl StatusWriter,
     id: &str,
     event: IssueEvent,
     to: &str,
+    reopen: Reopen,
 ) -> Result<Outcome> {
     let any = EventTransition {
         from: vec!["*".to_string()],
         to: to.to_string(),
     };
-    writer.move_status(id, event, &any, Reopen::Always)
+    writer.move_status(id, event, &any, reopen)
 }
 
 /// The status writer for the resolved tracker.
@@ -488,7 +490,7 @@ mod tests {
             current: "Backlog",
             wrote: Default::default(),
         };
-        let moved = set_status(&at, "1", IssueEvent::TodoDone, "Done").unwrap();
+        let moved = set_status(&at, "1", IssueEvent::TodoDone, "Done", Reopen::Always).unwrap();
         assert_eq!(moved, Outcome::Moved {
             from: Some("Backlog".into()),
             to: "Done".into()
@@ -498,7 +500,7 @@ mod tests {
             current: "done",
             wrote: Default::default(),
         };
-        let already = set_status(&at, "1", IssueEvent::TodoDone, "Done").unwrap();
+        let already = set_status(&at, "1", IssueEvent::TodoDone, "Done", Reopen::Always).unwrap();
         assert_eq!(already, Outcome::Already("done".into()));
         assert!(at.wrote.borrow().is_empty());
     }

@@ -5,7 +5,7 @@
 //! relation for a link, which sync keeps mirroring the tracker's.
 
 use devkit_common::tracker::{
-    status::same_status,
+    status::{Reopen, same_status},
     tickets::{CloseReason, TicketStatus},
 };
 use devkit_config::{EventTransition, IssueEvent, TrackerKind};
@@ -57,9 +57,9 @@ pub enum Verdict {
     Write,
     /// The tracker already holds the change; nothing to write.
     Already,
-    /// The ticket stands where the last sync left it, in a status the
-    /// event's `from` does not name: the todo changes, the status stays. A
-    /// GitHub `done` or `cancel` still closes the issue.
+    /// The event does not move the ticket: it stands where the last sync left
+    /// it, in a status the event's `from` does not name, and the todo still
+    /// changes. A GitHub `done` or `cancel` still closes the issue.
     NoMove,
     /// The tracker changed since the last sync; nothing may be written
     /// without asking.
@@ -91,10 +91,12 @@ pub struct StatusWrites {
 /// How a status push writes the event's `to`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldWrite {
-    /// Set it, with no `from` check: the verdict already decided.
-    Set,
+    /// Set it, with no `from` check: the verdict already decided. The
+    /// [`Reopen`] says whether it may take a closed issue out of its closed
+    /// status.
+    Set(Reopen),
     /// Move it as the event's `from` allows: the issue is already closed as
-    /// the change asks, and a project field may still lag behind.
+    /// the change asks, and its status may still lag behind.
     Move,
 }
 
@@ -115,7 +117,7 @@ fn named_from(event: &EventTransition) -> impl Iterator<Item = &str> {
 /// status is `baseline`, with `event` the `[ticket.events]` move the change
 /// fires on `tracker`. Statuses use [`status_name`] spelling. On GitHub, `done`
 /// and `cancel` also close the issue, so a closed issue is compared by its
-/// close reason and an open one by its project field.
+/// close reason and an open one by its status.
 pub fn status_verdict(
     local: LocalStatus,
     baseline: Option<&str>,
@@ -127,11 +129,18 @@ pub fn status_verdict(
     let closes = local.closes(tracker);
     let closed = closes.map(|reason| status_name(&TicketStatus::Closed(reason)));
     let writes = match &verdict {
-        Verdict::Write | Verdict::Conflict { .. } => StatusWrites {
-            close: closes,
-            field: event.map(|_| FieldWrite::Set),
-            record: closed.or_else(|| event.map(|e| e.to.clone())),
-        },
+        Verdict::Write | Verdict::Conflict { .. } => {
+            let reopen = match verdict {
+                Verdict::Conflict { .. } => Reopen::Always,
+                _ if event.is_some_and(|e| from_names(e, current)) => Reopen::Always,
+                _ => Reopen::WhenNamed,
+            };
+            StatusWrites {
+                close: closes,
+                field: event.map(|_| FieldWrite::Set(reopen)),
+                record: closed.or_else(|| event.map(|e| e.to.clone())),
+            }
+        }
         Verdict::Already => StatusWrites {
             close: None,
             field: (closes.is_some() && event.is_some()).then_some(FieldWrite::Move),
@@ -144,6 +153,12 @@ pub fn status_verdict(
         },
     };
     StatusVerdict { verdict, writes }
+}
+
+/// Whether one of `event`'s `from` entries names the status `current` is in.
+fn from_names(event: &EventTransition, current: &TicketStatus) -> bool {
+    let name = status_name(current);
+    named_from(event).any(|f| same_status(f, &name))
 }
 
 fn verdict_of(
@@ -174,7 +189,7 @@ fn verdict_of(
         };
     };
     let named: Vec<&str> = named_from(event).collect();
-    let in_from = named.iter().any(|f| same_status(f, &name));
+    let in_from = from_names(event, current);
     let unmoved = baseline.is_some_and(|b| same_status(b, &name));
     match (unmoved, in_from) {
         (_, true) => Verdict::Write,
@@ -444,10 +459,17 @@ mod tests {
         let closed = Some(CloseReason::Completed);
         assert_eq!(
             v.writes,
-            writes(closed, Some(FieldWrite::Set), "closed:completed")
+            writes(
+                closed,
+                Some(FieldWrite::Set(Reopen::WhenNamed)),
+                "closed:completed"
+            )
         );
         let v = status_verdict(LocalStatus::Done, Some("Todo"), &todo, Some(&done), LINEAR);
-        assert_eq!(v.writes, writes(None, Some(FieldWrite::Set), "Done"));
+        assert_eq!(
+            v.writes,
+            writes(None, Some(FieldWrite::Set(Reopen::WhenNamed)), "Done")
+        );
         let v = status_verdict(LocalStatus::Cancel, Some("Todo"), &todo, None, GITHUB);
         let closed = Some(CloseReason::NotPlanned);
         assert_eq!(v.writes, writes(closed, None, "closed:not_planned"));
@@ -467,7 +489,11 @@ mod tests {
         let closed = Some(CloseReason::Completed);
         assert_eq!(
             v.writes,
-            writes(closed, Some(FieldWrite::Set), "closed:completed")
+            writes(
+                closed,
+                Some(FieldWrite::Set(Reopen::Always)),
+                "closed:completed"
+            )
         );
     }
 

@@ -85,7 +85,7 @@ With `push = ["status"]` under `[ticket.sync]`, `devkit todo start`, `done` and 
 The `issue` source has these rules:
 
 - An issue can have no status. It reads as `""`.
-- A closed issue reopens only through an event whose `from` names its closed status. `"*"` does not match a closed issue.
+- A closed issue reopens only through an event whose `from` names its closed status. `"*"` does not match a closed issue. An event whose `to` is `Done` or `Not planned` closes the issue.
 - `Duplicate` cannot be a `to`, because it needs the original issue.
 - GitHub ignores a status it cannot apply. devkit compares the answer with the status it asked for, and fails naming both.
 - Where the server has no issue statuses, a config that names `issue` fails, naming the key. A config that defaults to `issue` reads every open issue as `""` and cannot move a status.
