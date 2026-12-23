@@ -26,11 +26,14 @@ fn now_secs() -> u64 {
 
 /// What a dashboard cache entry belongs to. Two projects on different trackers
 /// would otherwise serve each other's timelines, and two viewers of one
-/// project would serve each other's assigned issues.
+/// project would serve each other's assigned issues. A change of status source
+/// would otherwise keep showing the old statuses.
 pub struct CacheScope {
     pub tracker: TrackerKind,
     pub repo: String,
     pub viewer: String,
+    /// Where the cached issues' statuses were read, when the tracker is GitHub.
+    pub status_source: Option<devkit_config::StatusSource>,
 }
 
 /// Every component is hashed rather than interpolated, so no value — not even
@@ -47,6 +50,12 @@ fn path_for(scope: &CacheScope, key: &str) -> anyhow::Result<PathBuf> {
     scope.tracker.as_str().hash(&mut h);
     scope.repo.hash(&mut h);
     scope.viewer.hash(&mut h);
+    let status_source = match scope.status_source {
+        None => "",
+        Some(devkit_config::StatusSource::Issue) => "issue",
+        Some(devkit_config::StatusSource::Project) => "project",
+    };
+    status_source.hash(&mut h);
     let digest = format!("{:016x}", h.finish());
     // `key` is a compile-time literal from this module; the scope is not.
     Ok(paths::cache_dir()?
@@ -162,7 +171,23 @@ mod tests {
             tracker,
             repo: repo.to_string(),
             viewer: viewer.to_string(),
+            status_source: None,
         }
+    }
+
+    #[test]
+    fn two_status_sources_do_not_share_a_cache_entry() {
+        let from_issue = CacheScope {
+            status_source: Some(devkit_config::StatusSource::Issue),
+            ..scope(TrackerKind::Github, "o/r", "me")
+        };
+        let from_project = CacheScope {
+            status_source: Some(devkit_config::StatusSource::Project),
+            ..scope(TrackerKind::Github, "o/r", "me")
+        };
+        let issue = path_for(&from_issue, "issues").unwrap();
+        let project = path_for(&from_project, "issues").unwrap();
+        assert_ne!(issue, project);
     }
 
     #[test]

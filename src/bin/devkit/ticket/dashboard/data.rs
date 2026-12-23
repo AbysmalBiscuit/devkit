@@ -193,6 +193,7 @@ mod tests {
             tracker: devkit_common::tracker::TrackerKind::Linear,
             repo: String::new(),
             viewer: String::new(),
+            status_source: None,
         }
     }
 
