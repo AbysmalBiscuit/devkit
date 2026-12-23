@@ -47,7 +47,7 @@ impl TokenSource {
 
 pub(super) type Resolution = (Option<String>, TokenSource);
 
-/// The variables `gh` reads a token from for `host`, in its own order.
+/// The variables devkit reads a token from for `host`, in order.
 pub(super) fn token_vars(host: &str) -> [&'static str; 2] {
     if same_host(host, GITHUB_COM) {
         ["GH_TOKEN", "GITHUB_TOKEN"]
@@ -58,7 +58,10 @@ pub(super) fn token_vars(host: &str) -> [&'static str; 2] {
 
 /// The variable holding a token for `host`, which wins over a stored one.
 pub fn env_override(host: &str) -> Option<&'static str> {
-    from_env(host, &|k| std::env::var(k).ok()).map(|(key, _)| key)
+    let env = |k: &str| std::env::var(k).ok();
+    from_env(&token_vars(host), &env)
+        .or_else(|| from_env(&gh_vars(host), &env))
+        .map(|(key, _)| key)
 }
 
 /// Token and source for `owner`'s repositories on `host`, resolved once per
@@ -92,7 +95,7 @@ pub(super) fn resolved(host: &str, owner: Option<&str>) -> &'static Resolution {
 pub(super) fn gh_env(host: &str, owner: Option<&str>) -> Option<(&'static str, &'static str)> {
     secrets::github_token(host, owner?)?;
     match resolved(host, owner) {
-        (Some(token), TokenSource::Stored(_)) => Some((gh_var(host), token)),
+        (Some(token), TokenSource::Stored(_)) => Some((gh_vars(host)[0], token)),
         _ => None,
     }
 }
@@ -105,10 +108,13 @@ fn resolve(
     stored: impl Fn(&str) -> Option<String>,
     gh: impl FnOnce() -> Option<String>,
 ) -> Resolution {
-    if let Some((key, token)) = from_env(host, &env) {
+    if let Some((key, token)) = from_env(&token_vars(host), &env) {
         return (Some(token), TokenSource::Env(key));
     }
-    if let Some(owner) = owner
+    // With a variable `gh` reads set, `gh auth token` answers with it, as it
+    // does with no stored token, so the stored one is not consulted.
+    if from_env(&gh_vars(host), &env).is_none()
+        && let Some(owner) = owner
         && let Some(token) = stored(owner)
     {
         let whose = format!("{host}/{owner}").leak();
@@ -120,8 +126,11 @@ fn resolve(
     }
 }
 
-fn from_env(host: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<(&'static str, String)> {
-    token_vars(host).into_iter().find_map(|key| {
+fn from_env(
+    keys: &[&'static str],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<(&'static str, String)> {
+    keys.iter().copied().find_map(|key| {
         let token = env(key)?.trim().to_string();
         (!token.is_empty()).then_some((key, token))
     })
@@ -135,13 +144,13 @@ fn gh_token(host: &str) -> Option<String> {
     (!token.is_empty()).then(|| token.to_string())
 }
 
-/// The variable `gh` reads first for `host`. It reads `GH_TOKEN` for a
-/// `ghe.com` tenant as it does for github.com.
-fn gh_var(host: &str) -> &'static str {
+/// The variables `gh` reads a token from for `host`, in its own order. It
+/// treats a `ghe.com` tenant as it does github.com.
+fn gh_vars(host: &str) -> [&'static str; 2] {
     if host.to_ascii_lowercase().ends_with(".ghe.com") {
-        "GH_TOKEN"
+        ["GH_TOKEN", "GITHUB_TOKEN"]
     } else {
-        token_vars(host)[0]
+        token_vars(host)
     }
 }
 
@@ -216,6 +225,19 @@ mod tests {
     }
 
     #[test]
+    fn the_environment_gh_reads_wins_over_a_stored_token_on_a_ghe_com_host() {
+        let (token, source) = resolve(
+            "acme.ghe.com",
+            Some("acme"),
+            |k| (k == "GH_TOKEN").then(|| "made-up-env".to_string()),
+            |_| panic!("a stored token is not asked for when gh reads the environment"),
+            || Some("made-up-env".to_string()),
+        );
+        assert_eq!(token.as_deref(), Some("made-up-env"));
+        assert_eq!(source, TokenSource::Gh);
+    }
+
+    #[test]
     fn no_owner_never_asks_for_a_stored_token() {
         let (token, source) = resolve(
             "github.com",
@@ -249,10 +271,13 @@ mod tests {
     }
 
     #[test]
-    fn gh_var_names_the_variable_gh_reads_per_host() {
-        assert_eq!(gh_var("github.com"), "GH_TOKEN");
-        assert_eq!(gh_var("acme.ghe.com"), "GH_TOKEN");
-        assert_eq!(gh_var("ghe.acme.test"), "GH_ENTERPRISE_TOKEN");
+    fn gh_vars_name_the_variables_gh_reads_per_host() {
+        assert_eq!(gh_vars("github.com"), ["GH_TOKEN", "GITHUB_TOKEN"]);
+        assert_eq!(gh_vars("acme.ghe.com"), ["GH_TOKEN", "GITHUB_TOKEN"]);
+        assert_eq!(gh_vars("ghe.acme.test"), [
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN"
+        ]);
     }
 
     #[test]

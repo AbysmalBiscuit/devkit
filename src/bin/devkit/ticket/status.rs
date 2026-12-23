@@ -294,7 +294,8 @@ fn tracker_hint(t: &TrackerInfo) -> Option<String> {
         }
         TrackerKind::Github => {
             "No GitHub token — GitHub state gates stay closed, so nothing reports finished. \
-             Set GH_TOKEN/GITHUB_TOKEN or run `gh auth login`"
+             Set GH_TOKEN/GITHUB_TOKEN, run `devkit auth github --token <token>`, or run \
+             `gh auth login`"
         }
         TrackerKind::None if t.declared => return None,
         TrackerKind::None => {

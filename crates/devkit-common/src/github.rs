@@ -82,8 +82,9 @@ impl Api {
         }
     }
 
-    /// The token for this host, or `None` when neither the environment nor
-    /// `gh` has one. Callers then use their `gh` fallback.
+    /// The token for this host and owner, or `None` when neither the
+    /// environment, a stored token nor `gh` has one. Callers then use their
+    /// `gh` fallback.
     pub fn token(&self) -> Option<&'static str> {
         token::resolved(&self.host, self.owner.as_deref())
             .0
@@ -105,7 +106,7 @@ impl Api {
     pub fn token_hint(&self) -> String {
         let [a, b] = token_vars(&self.host);
         format!(
-            "set {a}/{b} or run `gh auth login --hostname {}`",
+            "set {a}/{b}, run `devkit auth github --token <token>`, or run `gh auth login --hostname {}`",
             self.host
         )
     }

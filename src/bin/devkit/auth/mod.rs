@@ -339,7 +339,7 @@ mod tests {
 
     #[test]
     fn the_identity_comes_from_the_token_not_the_active_gh_account() {
-        // resolve_token reads GH_TOKEN, then GITHUB_TOKEN, and only then falls
+        // devkit reads GH_TOKEN, then GITHUB_TOKEN, and only then falls
         // back to `gh auth token`. With either variable set, the active
         // gh account is not the identity devkit uses, and reporting it
         // as such would mislead precisely the user who most needs the
