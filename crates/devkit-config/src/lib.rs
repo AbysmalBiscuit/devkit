@@ -1136,7 +1136,9 @@ pub struct GithubConfig {
     /// and `"project"` is `status_field` on `project`. Unset, it is `"project"`
     /// when `project` is set and `"issue"` when not. devkit reads and writes
     /// this one alone, and never falls back to the other. `project` still
-    /// holds the other project fields under either.
+    /// holds the other project fields under either. With `"issue"`,
+    /// `workspace status` and `ticket dashboard` show an open issue's own
+    /// status too; with `"project"` they show it as `Open`.
     pub status_source: Option<StatusSource>,
     /// Skip GitHub's GraphQL API. A call with a REST path goes straight to
     /// it, one request per item where GraphQL would batch them; one with

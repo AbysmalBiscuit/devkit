@@ -9,6 +9,7 @@ use devkit_config::{EventTransition, IssueEvent, MappedStatus};
 use serde_json::{Value, json};
 
 use super::{
+    State, StateKind,
     github::issue_path,
     github_status::{close_issue, number},
     status::{Outcome, Reopen, Standing, StatusWriter, apply, same_status},
@@ -30,6 +31,21 @@ pub struct IssueStatus {
 }
 
 impl IssueStatus {
+    /// The state of an open issue in this status. A category GitHub adds later
+    /// says only that the issue is open, so it is unstarted.
+    pub fn into_open_state(self) -> State {
+        let kind = match self.category.as_str() {
+            "backlog" => StateKind::Backlog,
+            "started" => StateKind::Started,
+            _ => StateKind::Unstarted,
+        };
+        State {
+            kind,
+            name: self.name,
+            color: None,
+        }
+    }
+
     /// The todo status this status of an open issue stands for. A category
     /// GitHub adds later says only that the issue is open, so it is pending.
     pub fn todo_status(&self) -> MappedStatus {
@@ -335,6 +351,26 @@ mod tests {
             status("added_in_a_future_category").todo_status(),
             MappedStatus::Pending
         );
+    }
+
+    #[test]
+    fn an_open_status_keeps_its_name_and_takes_its_categorys_kind() {
+        let status = |category: &str| IssueStatus {
+            name: "Triaged".to_string(),
+            category: category.to_string(),
+        };
+        for (category, kind) in [
+            ("backlog", StateKind::Backlog),
+            ("planned", StateKind::Unstarted),
+            ("started", StateKind::Started),
+            ("added_in_a_future_category", StateKind::Unstarted),
+        ] {
+            let state = status(category).into_open_state();
+            assert_eq!(state.kind, kind);
+            assert_eq!(state.name, "Triaged");
+            assert_eq!(state.color, None);
+            assert!(state.kind.is_open());
+        }
     }
 
     #[test]
