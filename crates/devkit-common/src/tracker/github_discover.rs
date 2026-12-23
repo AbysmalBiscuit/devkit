@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(
             (v1.id.as_str(), v1.aliases.as_slice()),
             ("v1", &["3".to_string()][..]),
-            "`gh` takes a milestone by its title, issue_write by its number"
+            "a milestone is declared by its title, and issue_write takes its number"
         );
         assert_eq!(found.unmatched_users, ["octo (Octo Cat)"]);
         assert_eq!(found.truncated, [
