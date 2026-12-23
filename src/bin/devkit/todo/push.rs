@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use devkit_common::{
     caller::Caller,
     tracker::{
-        self, github_status,
+        self,
         relations::{self, Relations, TicketLinks as _},
         status::{self, StatusWriter as _},
     },
@@ -271,15 +271,13 @@ pub(crate) fn push_status(
         store.apply_unfired(edit)?;
         return Ok(true);
     }
+    let writer = status::writer_for(tracker.kind(), &config.github, &selected.forge.repos)
+        .with_context(unchanged)?;
     // A close needs no `[github] project`, so a missing one only skips the
     // event's move, and says so once the close has landed.
-    let (writer, unwritable) = match transition
-        .map(|_| status::writer_for(tracker.kind(), &config.github, &selected.forge.repos))
-    {
-        Some(Ok(writer)) => (Some(writer), None),
-        Some(Err(e)) if closes.is_some() => (None, Some(e)),
-        Some(Err(e)) => return Err(e.context(unchanged())),
-        None => (None, None),
+    let unmovable = match transition.and_then(|_| writer.can_move().err()) {
+        Some(e) if closes.is_none() => return Err(e.context(unchanged())),
+        unmovable => unmovable,
     };
     let current = tracker
         .tickets(std::slice::from_ref(key))
@@ -312,16 +310,14 @@ pub(crate) fn push_status(
         }
     }
     if let Some(reason) = writes.close {
-        let repo = selected.forge.repos.issues().with_context(unchanged)?;
-        github_status::close_issue(repo, github_status::number(key, &repo.slug)?, reason)
-            .with_context(unchanged)?;
-        if let Some(e) = &unwritable {
+        writer.close(key, reason).with_context(unchanged)?;
+        if let Some(e) = &unmovable {
             eprintln!("devkit todo: ticket {key} closed; [ticket.events.{event}] not moved: {e:#}");
         }
     }
-    if let (Some(writer), Some(t), Some(field)) = (&writer, transition, writes.field) {
+    if let (None, Some(t), Some(field)) = (&unmovable, transition, writes.field) {
         let moved = match field {
-            FieldWrite::Set => status::set_status(writer, key, event, &t.to),
+            FieldWrite::Set => status::set_status(&writer, key, event, &t.to),
             FieldWrite::Move => writer.move_status(key, event, t),
         };
         moved.with_context(|| match writes.close {

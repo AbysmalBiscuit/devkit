@@ -74,6 +74,7 @@ pub(crate) fn fire(
         return Ok(format!("[ticket.events.{event}] is not configured"));
     };
     let writer = writer_for(sel.tracker.tracker.kind(), &cfg.github, &sel.forge.repos)?;
+    writer.can_move()?;
     let id = match issue {
         Some(input) => sel.tracker.tracker.issue_ref(input)?.id,
         None => recorded_issue(dir)?,

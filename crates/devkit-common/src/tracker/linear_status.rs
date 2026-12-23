@@ -1,12 +1,13 @@
 //! Reading and writing a Linear issue's workflow state.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use devkit_config::{EventTransition, IssueEvent};
 use serde_json::Value;
 
 use super::{
     linear::{parse_id, post_graphql},
     status::{Outcome, StatusWriter, Statuses, apply},
+    tickets::CloseReason,
 };
 
 /// One query reading the issue's UUID, its state, and its team's states.
@@ -88,6 +89,14 @@ impl StatusWriter for LinearWriter {
         let read = self.read(id)?;
         let current = Some(read.current.clone()).filter(|c| !c.is_empty());
         apply(event, t, current, |to| self.write(id, &read, to))
+    }
+
+    fn can_move(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn close(&self, id: &str, _: CloseReason) -> Result<()> {
+        bail!("Linear closes {id} by moving it to a workflow state; it has no close of its own")
     }
 }
 
