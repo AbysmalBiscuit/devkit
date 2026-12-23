@@ -10,7 +10,7 @@ use devkit_common::{
     record,
     tracker::{
         self,
-        status::{Outcome, StatusWriter, writer_for},
+        status::{Outcome, Reopen, StatusWriter, writer_for},
     },
     vcs::{Vcs, VersionControl},
 };
@@ -80,14 +80,16 @@ pub(crate) fn fire(
         None => recorded_issue(dir)?,
     };
     let shown = |s: &Option<String>| s.clone().unwrap_or_else(|| "(none)".into());
-    Ok(match writer.move_status(&id, event, t)? {
-        Outcome::Moved { from, to } => format!("moved {id}: {} -> {to}", shown(&from)),
-        Outcome::Already(current) => format!("{id} is already {current}"),
-        Outcome::NotFrom(current) => format!(
-            "{id} is {}, not in [ticket.events.{event}] from",
-            shown(&current)
-        ),
-    })
+    Ok(
+        match writer.move_status(&id, event, t, Reopen::WhenNamed)? {
+            Outcome::Moved { from, to } => format!("moved {id}: {} -> {to}", shown(&from)),
+            Outcome::Already(current) => format!("{id} is already {current}"),
+            Outcome::NotFrom(current) => format!(
+                "{id} is {}, not in [ticket.events.{event}] from",
+                shown(&current)
+            ),
+        },
+    )
 }
 
 /// Fire `event` from inside another command: report the outcome on stderr,

@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 
 use super::{
     AssignedIssue, IssueDetails, IssueRef, PrRef, State, StateKind, Tracker, TrackerKind,
-    github_tickets::{BoardRef, GithubTickets},
+    github_tickets::{GithubTickets, StatusPlace},
     tickets::SyncedTicket,
 };
 use crate::{
@@ -78,7 +78,7 @@ pub fn parse_rest_issue(v: &serde_json::Value, id: &str) -> Option<IssueDetails>
     })
 }
 
-fn issue_path(slug: &str, number: u64) -> String {
+pub(super) fn issue_path(slug: &str, number: u64) -> String {
     format!("/repos/{slug}/issues/{number}")
 }
 
@@ -707,8 +707,8 @@ fn parse_reference(s: &str, host: &str) -> Option<(String, u64)> {
 pub struct GithubTracker {
     repo: Repo,
     api: Api,
-    /// Where a synced ticket's status is read, `None` without a project.
-    board: Option<BoardRef>,
+    /// Where a synced ticket's status is read; `None` reads no status.
+    place: Option<StatusPlace>,
 }
 
 impl GithubTracker {
@@ -717,13 +717,13 @@ impl GithubTracker {
         GithubTracker {
             repo,
             api,
-            board: None,
+            place: None,
         }
     }
 
-    /// This tracker, reading synced tickets' statuses from `board`.
-    pub fn with_board(self, board: Option<BoardRef>) -> GithubTracker {
-        GithubTracker { board, ..self }
+    /// This tracker, reading synced tickets' statuses from `place`.
+    pub fn with_status_place(self, place: Option<StatusPlace>) -> GithubTracker {
+        GithubTracker { place, ..self }
     }
 }
 
@@ -982,7 +982,7 @@ impl GithubTracker {
         GithubTickets {
             repo: &self.repo,
             api: &self.api,
-            board: self.board.clone(),
+            place: self.place.clone(),
         }
     }
 }

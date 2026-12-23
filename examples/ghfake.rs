@@ -20,7 +20,9 @@
 //! `graphql_mutation.json`, unless a `graphql_<n>.json` or
 //! `graphql_mutation_<n>.json` answers the n-th call of its kind. The REST
 //! read of PR `<n>` answers from `rest_pull_<n>.json` the same way, unless a
-//! `rest_pull_<n>_<k>.json` answers its k-th read.
+//! `rest_pull_<n>_<k>.json` answers its k-th read. A PATCH of issue `<n>`
+//! answers from `rest_issue_<n>_patch.json`, and the planning statuses from
+//! `rest_planning_statuses.json`, each a 404 when absent.
 //!
 //! A `hang` file there makes every call, once logged, wait until the file is
 //! removed, as a tracker that stops answering would; it gives up after a
@@ -150,6 +152,12 @@ fn rest(dir: &Path, args: &[String]) {
         ),
         ("GET", ["repos", _, _, "issues"]) => print!("{}", read_or(dir, "rest_issues.json", "[]")),
         ("GET", ["repos", _, _, "issues", n]) => serve_or_404(dir, &format!("rest_issue_{n}.json")),
+        ("PATCH", ["repos", _, _, "issues", n]) => {
+            serve_or_404(dir, &format!("rest_issue_{n}_patch.json"))
+        }
+        ("GET", ["repos", _, _, "planning-statuses"]) => {
+            serve_or_404(dir, "rest_planning_statuses.json")
+        }
         ("GET", ["repos", _, _, "issues", n, "dependencies", "blocked_by"]) => print!(
             "{}",
             read_or(dir, &format!("rest_issue_{n}_blocked_by.json"), "[]")

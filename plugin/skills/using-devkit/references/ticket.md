@@ -61,7 +61,7 @@ A tracker MCP write is held to the same levels once its `[harness.ticket_tools]`
 
 ## Status events
 
-`[ticket.events]` moves the ticket's tracker status when devkit acts on it: a Linear workflow state, or on GitHub the single-select field of the Projects v2 project `[github] project` names. Each event moves the ticket only from a status its `from` lists, and a ticket already at `to` is left alone. `[issue.events]`, its old name, still loads. With neither, devkit reads and writes no tracker status. `devkit schema` documents the keys.
+`[ticket.events]` moves the ticket's tracker status when devkit acts on it: a Linear workflow state, or on GitHub the status `[github] status_source` names (below). Each event moves the ticket only from a status its `from` lists, and a ticket already at `to` is left alone. `[issue.events]`, its old name, still loads. With neither, devkit reads and writes no tracker status. `devkit schema` documents the keys.
 
 | Event | Fires | Where |
 |---|---|---|
@@ -78,9 +78,24 @@ A tracker MCP write is held to the same levels once its `[harness.ticket_tools]`
 
 With `push = ["status"]` under `[ticket.sync]`, `devkit todo start`, `done` and `cancel` fire `todo_start`, `todo_done` and `todo_cancel` in the foreground instead, stop on a ticket the tracker moved since the last sync, and on GitHub close the issue on `done` and `cancel`. With `"parent"` and `"blocking"` in `push`, `devkit todo move`, `block` and `unblock` between two ticket todos write the sub-issue and blocked-by links. `references/todo.md` covers both.
 
-`ticket event <event> [ID|URL]` reruns one event by hand, for the worktree's own ticket when no id is given: it retries a failed move or shows its error, whatever the record says. It prints what it did: the move, that the ticket is already there, or that its status is not in `from`. `devkit doctor`'s `ticket_events` row lists each transition. On GitHub it also checks the project, its status field and every status name, which proves the token can read the project but not that it can write: a token with only `read:project` passes the row and fails on the first move. On Linear it only lists them, since a team's states are known once an issue is read, so an unknown name surfaces on the first move.
+### Where a GitHub issue's status lives
 
-On GitHub the token needs the `project` scope. Without it each move fails naming the remedy: `gh auth refresh -s project` for a token `gh` supplies, or reissuing the variable it came from (`GH_TOKEN`, say) with `project` for a token from the environment.
+`[github] status_source = "issue"` uses the issue's own status. `"project"` uses the single-select field `[github] status_field` of `[github] project`. Unset, it is `project` when `[github] project` is set, and `issue` when not. Sync, events, todo pushes, and `devkit doctor` all use that one source. devkit never writes both and never falls back to the other. GitHub's own status sync can mirror them.
+
+The `issue` source has these rules:
+
+- An issue can have no status. It reads as `""`.
+- A closed issue reopens only through an event whose `from` names its closed status. `"*"` does not match a closed issue.
+- `Duplicate` cannot be a `to`, because it needs the original issue.
+- GitHub ignores a status it cannot apply. devkit compares the answer with the status it asked for, and fails naming both.
+- Where the server has no issue statuses, a config that names `issue` fails, naming the key. A config that defaults to `issue` reads every open issue as `""` and cannot move a status.
+- One issue's status is read and written over REST, so it works with `[github] no_graphql = true`.
+
+### Rerunning an event
+
+`ticket event <event> [ID|URL]` reruns one event by hand, for the worktree's own ticket when no id is given: it retries a failed move or shows its error, whatever the record says. It prints what it did: the move, that the ticket is already there, or that its status is not in `from`. `devkit doctor`'s `ticket_events` row lists each transition. On GitHub it also checks that the source has every status name and that an event can move to each `to`. That proves the token can read the source but not that it can write: a token with only `read:project` passes the row and fails on the first move. The `status_source` row names the source in use. On Linear it only lists them, since a team's states are known once an issue is read, so an unknown name surfaces on the first move.
+
+With the `project` source the token needs the `project` scope. Without it each move fails naming the remedy: `gh auth refresh -s project` for a token `gh` supplies, or reissuing the variable it came from (`GH_TOKEN`, say) with `project` for a token from the environment.
 
 ## `dashboard`
 

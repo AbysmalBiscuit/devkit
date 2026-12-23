@@ -111,6 +111,7 @@ fn parse_issue(v: &Value) -> Option<SyncedTicket> {
                 .to_string(),
         ),
         blocked_by,
+        unmapped: None,
         parent: v
             .pointer("/parent/identifier")
             .and_then(Value::as_str)

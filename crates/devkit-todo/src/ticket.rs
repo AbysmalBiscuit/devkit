@@ -174,6 +174,12 @@ fn mapped_kind(status: MappedStatus) -> StatusKind {
     }
 }
 
+/// The todo status `ticket` maps to: by the map, else by what its tracker says
+/// its status stands for. `None` for a name neither knows.
+fn target_of(ticket: &SyncedTicket, config: &TicketSyncConfig) -> Option<StatusKind> {
+    target(&ticket.status, config).or_else(|| ticket.unmapped.map(mapped_kind))
+}
+
 /// The todo status `status` maps to, `None` for a name the map lacks.
 fn target(status: &TicketStatus, config: &TicketSyncConfig) -> Option<StatusKind> {
     match status {
@@ -185,9 +191,9 @@ fn target(status: &TicketStatus, config: &TicketSyncConfig) -> Option<StatusKind
     }
 }
 
-/// Fails, naming every fault, when a fetched ticket is in a status the map
-/// lacks, the map names one status twice, or the map names a status
-/// `known_names` lacks.
+/// Fails, naming every fault, when a fetched ticket is in a status neither the
+/// map nor its tracker gives a todo status, the map names one status twice, or
+/// the map names a status `known_names` lacks.
 fn validate(
     fetched: &[SyncedTicket],
     known_names: &[String],
@@ -196,7 +202,7 @@ fn validate(
     let mut unmapped: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for ticket in fetched {
         if let TicketStatus::Named(name) = &ticket.status
-            && config.lookup(name).is_none()
+            && target_of(ticket, config).is_none()
         {
             unmapped.entry(name.trim()).or_default().push(&ticket.key);
         }
@@ -273,7 +279,7 @@ pub fn plan(
     let mut relations = Vec::new();
     for ticket in fetched {
         let name = status_name(&ticket.status);
-        let to = target(&ticket.status, config).expect("validated");
+        let to = target_of(ticket, config).expect("validated");
         let text = todo_text(tracker, &ticket.key, &ticket.title);
         let edit = |change| PlannedEdit {
             key: ticket.key.clone(),

@@ -39,6 +39,7 @@ fn ticket(key: &str, status: &str) -> SyncedTicket {
         status: TicketStatus::Named(status.into()),
         blocked_by: Vec::new(),
         parent: None,
+        unmapped: None,
     }
 }
 
@@ -100,6 +101,34 @@ fn a_new_ticket_becomes_one_todo_on_the_node() {
         to: StatusKind::InProgress,
         actor: Holder::tracker(),
     });
+}
+
+#[test]
+fn an_unmapped_status_with_a_meaning_takes_it() {
+    let mut in_review = ticket("65", "In review");
+    in_review.unmapped = Some(devkit_config::MappedStatus::InProgress);
+    let out = run(&[], &[in_review]);
+    assert_eq!(out.adds.len(), 1, "{out:?}");
+    assert_eq!(
+        out.adds[0]
+            .ticket
+            .as_ref()
+            .and_then(|t| t.synced_status.as_deref()),
+        Some("In review")
+    );
+    assert_eq!(out.edits, [edit(
+        "65",
+        Change::SetStatus(StatusKind::InProgress)
+    )]);
+}
+
+#[test]
+fn the_map_wins_over_the_trackers_meaning() {
+    let mut todo_ticket = ticket("65", "Todo");
+    todo_ticket.unmapped = Some(devkit_config::MappedStatus::InProgress);
+    let out = run(&[], &[todo_ticket]);
+    assert_eq!(out.adds.len(), 1, "{out:?}");
+    assert!(out.edits.is_empty(), "{out:?}");
 }
 
 #[test]

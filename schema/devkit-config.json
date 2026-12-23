@@ -501,14 +501,14 @@
           "default": [
             "*"
           ],
-          "description": "The statuses the issue may move from. `*` matches any status, and the\nempty string matches an issue with no status (on GitHub, one outside\n`[github] project` or with the field unset). Names match\ncase-insensitively, ignoring surrounding whitespace. `[\"*\"]` when\nunset.",
+          "description": "The statuses the issue may move from. `*` matches any status, but never\na closed GitHub issue's own status, so only a `from` that names that\nstatus reopens the issue. The empty string matches an issue with no\nstatus (on GitHub, one with none in `[github] status_source`). Names\nmatch case-insensitively, ignoring surrounding whitespace. `[\"*\"]` when\nunset.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "to": {
-          "description": "The status the issue moves to, matched like `from`. An issue already\nthere is left alone, whatever `from` says.",
+          "description": "The status the issue moves to, matched like `from`. An issue already\nthere is left alone, whatever `from` says. GitHub's own `Duplicate`\nstatus needs the original issue, so it cannot be a `to`.",
           "type": "string"
         }
       },
@@ -753,7 +753,7 @@
     },
     "GithubConfig": {
       "additionalProperties": false,
-      "description": "Which GitHub repository holds this project's issues, for the GitHub\ntracker, and which Projects v2 project holds their status for\n`[ticket.events]`. The repository pull requests go to is `[forge] repo`,\nsince a project on any forge has one.\n\nUnknown keys are refused: a misspelled `issue_repo` ignored would default\nfrom `origin` and query another repository's issues.\n\n```toml\n[github]\nissues_repo = \"org/planning\"\nproject = \"org/3\"\nstatus_field = \"Status\"\n```",
+      "description": "Which GitHub repository holds this project's issues, for the GitHub\ntracker, and where their status is kept. The repository pull requests go\nto is `[forge] repo`, since a project on any forge has one.\n\nUnknown keys are refused: a misspelled `issue_repo` ignored would default\nfrom `origin` and query another repository's issues.\n\n```toml\n[github]\nissues_repo = \"org/planning\"\nproject = \"org/3\"\nstatus_field = \"Status\"\n```",
       "properties": {
         "issues_repo": {
           "default": null,
@@ -778,7 +778,7 @@
             }
           ],
           "default": null,
-          "description": "The Projects v2 project whose single-select field holds the issues'\nstatus, which `[ticket.events]` moves under the GitHub tracker:\n`\"owner/N\"`, or a bare `N` owned by `issues_repo`'s owner. Without it,\na GitHub tracker's events fail naming this key."
+          "description": "The Projects v2 project whose single-select field can hold the issues'\nstatus, which `[ticket.events]` moves under the GitHub tracker:\n`\"owner/N\"`, or a bare `N` owned by `issues_repo`'s owner. Whether it\nholds the status is `status_source`'s to say."
         },
         "status_field": {
           "default": null,
@@ -787,6 +787,18 @@
             "string",
             "null"
           ]
+        },
+        "status_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StatusSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Where an issue's status is kept, for `[ticket.sync]`, `[ticket.events]`,\ntodo pushes and `devkit doctor`: `\"issue\"` is the issue's own status,\nand `\"project\"` is `status_field` on `project`. Unset, it is `\"project\"`\nwhen `project` is set and `\"issue\"` when not. devkit reads and writes\nthis one alone, and never falls back to the other. `project` still\nholds the other project fields under either."
         }
       },
       "type": "object"
@@ -2062,6 +2074,21 @@
         }
       ]
     },
+    "StatusSource": {
+      "description": "Where a GitHub issue's status is kept.",
+      "oneOf": [
+        {
+          "const": "issue",
+          "description": "The issue's own status, from GitHub's issue statuses.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "The single-select field `status_field` on `project`.",
+          "type": "string"
+        }
+      ]
+    },
     "Step": {
       "description": "One step of a sequence task: run a sibling command task, or bring an app up.\n\n```toml\n[tasks.stack]\nsteps = [{ task = \"api-build\" }, { up = \"api\" }]\n```",
       "oneOf": [
@@ -2373,7 +2400,7 @@
     },
     "TicketConfig": {
       "additionalProperties": false,
-      "description": "The `[ticket]` table, also read under its old name `[issue]`. Each event\nmoves the ticket's status (a Linear state, or `[github] status_field`) from\na `from` status to `to`; an event with no table does nothing. The statuses\nname one board, so keep the events in the repository's `devkit.toml`: tables\nmerge key by key across layers.\n\n```toml\n[ticket.events.setup]\nto = \"Todo\"\n\n[ticket.events.start]\nfrom = [\"\", \"Todo\", \"Backlog\"]\nto = \"In progress\"\n\n[ticket.events.pr_open]\nto = \"In review\"\n\n[ticket.events.todo_done]\nto = \"Done\"\n\n[github]\nproject = 3            # or \"some-org/7\"\nstatus_field = \"Status\"\n```",
+      "description": "The `[ticket]` table, also read under its old name `[issue]`. Each event\nmoves the ticket's status (a Linear state, or on GitHub the one\n`[github] status_source` names) from a `from` status to `to`; an event with\nno table does nothing. The statuses name one board, so keep the events in\nthe repository's `devkit.toml`: tables merge key by key across layers.\n\n```toml\n[ticket.events.setup]\nto = \"Todo\"\n\n[ticket.events.start]\nfrom = [\"\", \"Todo\", \"Backlog\"]\nto = \"In progress\"\n\n[ticket.events.pr_open]\nto = \"In review\"\n\n[ticket.events.todo_done]\nto = \"Done\"\n\n[github]\nproject = 3            # or \"some-org/7\"\nstatus_field = \"Status\"\n```",
       "properties": {
         "events": {
           "$ref": "#/$defs/TicketEventsConfig",
@@ -2542,7 +2569,7 @@
             "$ref": "#/$defs/MappedStatus"
           },
           "default": {},
-          "description": "Each tracker status name and the todo status it maps to. Names match\ncase-insensitively, ignoring surrounding whitespace. `\"\"` names an\nopen GitHub issue with no `[github] status_field` value: one outside\n`[github] project`, or every open issue without one. A closed GitHub\nissue maps by its close reason instead: completed, or cancelled when\nclosed as not planned or as a duplicate. A synced ticket in a status\nthis map does not name, two names here that match each other, or a\nname here no tracker status has (on Linear, no team's), fails the\nsync naming it, and nothing is written.",
+          "description": "Each tracker status name and the todo status it maps to. Names match\ncase-insensitively, ignoring surrounding whitespace. `\"\"` names an\nopen GitHub issue with no status in `[github] status_source`. A closed\nGitHub issue maps by its close reason instead: completed, or cancelled\nwhen closed as not planned or as a duplicate. A GitHub issue's own\nstatus that this map does not name follows its category: pending for\nbacklog and planned, in progress for started. Any other synced ticket\nin a status this map does not name, two names here that match each\nother, or a name here no tracker status has (on Linear, no team's),\nfails the sync naming it, and nothing is written.",
           "type": "object"
         }
       },
@@ -2854,7 +2881,8 @@
         "issues_repo": null,
         "no_graphql": false,
         "project": null,
-        "status_field": null
+        "status_field": null,
+        "status_source": null
       },
       "description": "Which GitHub repository backs the GitHub tracker's issues, and which\nProjects v2 project holds their status."
     },

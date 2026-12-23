@@ -62,8 +62,8 @@ fn selected(
         None => (None, Default::default(), Default::default()),
     };
     let forge = forge::resolve(&forge_cfg, &github, start, pr_override);
-    let board = super::github_tickets::BoardRef::of(&github);
-    let tracker = super::resolve_with_board(kind, dir, &forge.repos, board);
+    let place = super::github_tickets::StatusPlace::of(&github);
+    let tracker = super::resolve_with_status_place(kind, dir, &forge.repos, Some(place));
     Selected {
         tracker,
         forge,

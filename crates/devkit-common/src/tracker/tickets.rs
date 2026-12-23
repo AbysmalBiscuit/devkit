@@ -1,6 +1,8 @@
 //! Tickets as `devkit todo sync` reads them: the fields a ticket's todo
 //! follows, from whichever tracker holds them. Every read here is read-only.
 
+use devkit_config::MappedStatus;
+
 use super::status::same_status;
 
 /// One ticket as a sync reads it.
@@ -16,6 +18,10 @@ pub struct SyncedTicket {
     pub blocked_by: Vec<String>,
     /// The key of the ticket this one is a sub-issue of.
     pub parent: Option<String>,
+    /// The todo status `status` stands for when `[ticket.sync.statuses]` does
+    /// not map it. `None` where the tracker gives a name without a meaning,
+    /// so an unmapped name is an error.
+    pub unmapped: Option<MappedStatus>,
 }
 
 /// Whether `ticket` is closed, or in one of `closed_names`: a ticket no
@@ -31,9 +37,10 @@ pub fn in_closed_name(ticket: &SyncedTicket, closed_names: &[String]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TicketStatus {
     /// A status the tracker names: a Linear workflow state, or an open GitHub
-    /// issue's `[github] status_field` option, `""` when it has none.
+    /// issue's status where `[github] status_source` keeps it, `""` when it has
+    /// none.
     Named(String),
-    /// A closed GitHub issue, whatever its project field says.
+    /// A closed GitHub issue, whatever a project field says.
     Closed(CloseReason),
 }
 

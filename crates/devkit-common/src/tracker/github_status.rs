@@ -8,7 +8,7 @@ use devkit_config::{EventTransition, IssueEvent, ProjectRef};
 use serde_json::Value;
 
 use super::{
-    status::{Outcome, StatusWriter, Statuses, apply},
+    status::{Outcome, Reopen, Standing, StatusWriter, Statuses, apply},
     tickets::CloseReason,
 };
 use crate::{
@@ -261,12 +261,12 @@ pub fn close_mutation(issue_id: &str, reason: CloseReason) -> String {
 pub struct GithubWriter {
     repo: Repo,
     api: Api,
-    project: Option<ProjectRef>,
+    project: ProjectRef,
     field: String,
 }
 
 impl GithubWriter {
-    pub fn new(repo: Repo, project: Option<ProjectRef>, field: String) -> Self {
+    pub fn new(repo: Repo, project: ProjectRef, field: String) -> Self {
         let api = Api::new(&repo.host);
         GithubWriter {
             repo,
@@ -276,48 +276,21 @@ impl GithubWriter {
         }
     }
 
-    /// Send `query` with the host's token, or through `gh` when none
-    /// resolves, and fail on the errors [`check`] rejects.
-    fn send(&self, query: &str) -> Result<Value> {
-        let resp = self.api.graphql_or_gh(query, Api::graphql_value)?;
-        check(&resp, self.api.token_source())?;
-        Ok(resp)
-    }
-
-    fn project(&self) -> Result<&ProjectRef> {
-        self.project.as_ref().context(
-            "set [github] project to the Projects v2 project that holds the issues' status",
-        )
-    }
-
-    /// Read the project and its status field, and confirm it holds every
-    /// status the transitions name. In `from`, `*` and the empty string are
-    /// patterns rather than options; `to` must always be an option.
-    pub fn check_board(&self, transitions: &[(IssueEvent, &EventTransition)]) -> Result<()> {
-        let resp = self.send(&board_query(&self.repo.slug, self.project()?, &self.field))?;
-        let board = parse_board(&resp, &self.field)?;
-        for (event, t) in transitions {
-            for from in t.from.iter().filter(|f| !matches!(f.trim(), "" | "*")) {
-                board
-                    .option_id(from, &self.field)
-                    .with_context(|| format!("[ticket.events.{event}] from"))?;
-            }
-            board
-                .option_id(&t.to, &self.field)
-                .with_context(|| format!("[ticket.events.{event}] to"))?;
-        }
-        Ok(())
-    }
-
     fn read(&self, n: u64) -> Result<StatusRead> {
-        let resp = self.send(&status_query(
-            &self.repo.slug,
-            n,
-            self.project()?,
-            &self.field,
-        ))?;
+        let resp = send(
+            &self.api,
+            &status_query(&self.repo.slug, n, &self.project, &self.field),
+        )?;
         parse_status(&resp, &self.field)
     }
+}
+
+/// Send `query` with the host's token, or through `gh` when none resolves,
+/// and fail on the errors [`check`] rejects.
+fn send(api: &Api, query: &str) -> Result<Value> {
+    let resp = api.graphql_or_gh(query, Api::graphql_value)?;
+    check(&resp, api.token_source())?;
+    Ok(resp)
 }
 
 /// The issue number `id` names in `slug`: `65`, `#65` or `slug#65`. An
@@ -334,25 +307,63 @@ pub fn number(id: &str, slug: &str) -> Result<u64> {
 }
 
 impl StatusWriter for GithubWriter {
-    fn move_status(&self, id: &str, event: IssueEvent, t: &EventTransition) -> Result<Outcome> {
+    fn move_status(
+        &self,
+        id: &str,
+        event: IssueEvent,
+        t: &EventTransition,
+        reopen: Reopen,
+    ) -> Result<Outcome> {
         let read = self.read(number(id, &self.repo.slug)?)?;
-        apply(event, t, read.current.clone(), |to| self.write(&read, to))
+        apply(
+            event,
+            t,
+            Standing::open(read.current.clone()),
+            reopen,
+            |to| self.write(&read, to),
+        )
     }
 
     fn can_move(&self) -> Result<()> {
-        self.project().map(|_| ())
-    }
-
-    /// Needs no `[github] project`: an issue's open state is its own, apart
-    /// from any board.
-    fn close(&self, id: &str, reason: CloseReason) -> Result<()> {
-        let slug = &self.repo.slug;
-        let number = number(id, slug)?;
-        let issue_id = parse_issue_id(&self.send(&issue_id_query(slug, number))?, slug, number)?;
-        self.send(&close_mutation(&issue_id, reason))
-            .with_context(|| format!("closing {slug}#{number}"))?;
         Ok(())
     }
+
+    fn check_events(&self, transitions: &[(IssueEvent, &EventTransition)]) -> Result<()> {
+        let resp = send(
+            &self.api,
+            &board_query(&self.repo.slug, &self.project, &self.field),
+        )?;
+        let board = parse_board(&resp, &self.field)?;
+        for (event, t) in transitions {
+            for from in t.from.iter().filter(|f| !matches!(f.trim(), "" | "*")) {
+                board
+                    .option_id(from, &self.field)
+                    .with_context(|| format!("[ticket.events.{event}] from"))?;
+            }
+            board
+                .option_id(&t.to, &self.field)
+                .with_context(|| format!("[ticket.events.{event}] to"))?;
+        }
+        Ok(())
+    }
+
+    fn close_covers(&self, _: CloseReason, _: IssueEvent, _: &EventTransition) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn close(&self, id: &str, reason: CloseReason) -> Result<()> {
+        close_issue(&self.api, &self.repo, id, reason)
+    }
+}
+
+/// Close the issue `id` names in `repo`, through its open state alone.
+pub(super) fn close_issue(api: &Api, repo: &Repo, id: &str, reason: CloseReason) -> Result<()> {
+    let slug = &repo.slug;
+    let number = number(id, slug)?;
+    let issue_id = parse_issue_id(&send(api, &issue_id_query(slug, number))?, slug, number)?;
+    send(api, &close_mutation(&issue_id, reason))
+        .with_context(|| format!("closing {slug}#{number}"))?;
+    Ok(())
 }
 
 impl GithubWriter {
@@ -363,16 +374,15 @@ impl GithubWriter {
         let option = board.option_id(to, &self.field)?;
         let item = match &read.item_id {
             Some(item) => item.clone(),
-            None => parse_added_item(
-                &self.send(&add_item_mutation(&board.project_id, &read.issue_id))?,
-            )?,
+            None => parse_added_item(&send(
+                &self.api,
+                &add_item_mutation(&board.project_id, &read.issue_id),
+            )?)?,
         };
-        self.send(&set_field_mutation(
-            &board.project_id,
-            &item,
-            &board.field_id,
-            option,
-        ))?;
+        send(
+            &self.api,
+            &set_field_mutation(&board.project_id, &item, &board.field_id, option),
+        )?;
         Ok(())
     }
 }

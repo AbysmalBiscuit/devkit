@@ -260,16 +260,51 @@ fn tasks_row(start: &std::path::Path) -> Option<Row> {
     })
 }
 
-/// Each `[ticket.events]` transition, checked against the tracker: on GitHub,
-/// that the project and its single-select field exist, hold every status the
-/// events name, and that the token may read them. None when no event is
-/// configured or the config does not load, which the `config` row reports.
+/// Where a GitHub ticket's status is read and written, which nothing else on
+/// the CLI reveals. None when nothing here uses a ticket's status.
+fn status_source_row(
+    start: &std::path::Path,
+    selection: &(Resolved, devkit_common::forge::Resolved),
+) -> Option<Row> {
+    use devkit_config::{StatusSource, TrackerKind};
+
+    let (cfg, _) = devkit_common::config::resolve(None, start).ok()?;
+    let uses_status = cfg.ticket.events.any() || !cfg.ticket.sync.rules.is_empty();
+    if !matches!(selection.0.tracker.kind(), TrackerKind::Github) || !uses_status {
+        return None;
+    }
+    let github = &cfg.github;
+    let source = match github.status_source() {
+        StatusSource::Issue => "issue: each issue's own status".to_string(),
+        StatusSource::Project => format!(
+            "project: the `{}` field of [github] project",
+            github.status_field()
+        ),
+    };
+    let reason = if github.status_source.is_some() {
+        " ([github] status_source)"
+    } else if github.project.is_some() {
+        " (default, with [github] project set)"
+    } else {
+        " (default, with no [github] project)"
+    };
+    Some(Row {
+        key: "status_source",
+        data: serde_json::Value::Null,
+        source: Source::Unset,
+        check: Check::Ok(format!("{source}{reason}")),
+    })
+}
+
+/// Each `[ticket.events]` transition, checked against the tracker as
+/// `StatusWriter::check_events` does. None when no event is configured or the
+/// config does not load, which the `config` row reports.
 fn ticket_events_row(
     start: &std::path::Path,
     selection: &(Resolved, devkit_common::forge::Resolved),
     steps: &Steps,
 ) -> Option<Row> {
-    use devkit_common::tracker::status::{Writer, writer_for};
+    use devkit_common::tracker::status::{StatusWriter as _, writer_for};
     use devkit_config::IssueEvent;
 
     let (cfg, _) = devkit_common::config::resolve(None, start).ok()?;
@@ -295,15 +330,12 @@ fn ticket_events_row(
         .join("; ");
     let check = match writer_for(selection.0.tracker.kind(), &cfg.github, &selection.1.repos) {
         Err(e) => Check::Invalid(format!("{e:#}")),
-        Ok(Writer::Linear(_)) => Check::Ok(summary),
-        Ok(Writer::Github(w)) => {
-            match steps.during("Checking the project board...", || {
-                w.check_board(&configured)
-            }) {
-                Ok(()) => Check::Ok(summary),
-                Err(e) => Check::Invalid(format!("{e:#}")),
-            }
-        }
+        Ok(w) => match steps.during("Checking the ticket statuses...", || {
+            w.check_events(&configured)
+        }) {
+            Ok(()) => Check::Ok(summary),
+            Err(e) => Check::Invalid(format!("{e:#}")),
+        },
     };
     Some(Row {
         key: "ticket_events",
@@ -590,6 +622,7 @@ fn gather(steps: &Steps) -> Vec<Row> {
         harness_log_row(),
     ];
     rows.extend(tasks_row(std::path::Path::new(".")));
+    rows.extend(status_source_row(std::path::Path::new("."), &selection));
     rows.extend(ticket_events_row(
         std::path::Path::new("."),
         &selection,

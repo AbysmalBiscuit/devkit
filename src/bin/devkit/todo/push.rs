@@ -273,11 +273,18 @@ pub(crate) fn push_status(
     }
     let writer = status::writer_for(tracker.kind(), &config.github, &selected.forge.repos)
         .with_context(unchanged)?;
-    // A close needs no `[github] project`, so a missing one only skips the
-    // event's move, and says so once the close has landed.
+    // A close does not need a status to move to, so a source that cannot move
+    // one only skips the event's move, and says so once the close has landed.
     let unmovable = match transition.and_then(|_| writer.can_move().err()) {
         Some(e) if closes.is_none() => return Err(e.context(unchanged())),
         unmovable => unmovable,
+    };
+    // Checked before the ticket is read, so a refusal comes before any write.
+    let covered = match (&unmovable, transition, closes) {
+        (None, Some(t), Some(reason)) => writer
+            .close_covers(reason, event, t)
+            .with_context(unchanged)?,
+        _ => false,
     };
     let current = tracker
         .tickets(std::slice::from_ref(key))
@@ -315,10 +322,10 @@ pub(crate) fn push_status(
             eprintln!("devkit todo: ticket {key} closed; [ticket.events.{event}] not moved: {e:#}");
         }
     }
-    if let (None, Some(t), Some(field)) = (&unmovable, transition, writes.field) {
+    if let (false, None, Some(t), Some(field)) = (covered, &unmovable, transition, writes.field) {
         let moved = match field {
             FieldWrite::Set => status::set_status(&writer, key, event, &t.to),
-            FieldWrite::Move => writer.move_status(key, event, t),
+            FieldWrite::Move => writer.move_status(key, event, t, status::Reopen::WhenNamed),
         };
         moved.with_context(|| match writes.close {
             Some(_) => format!(
