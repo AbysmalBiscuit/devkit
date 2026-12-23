@@ -297,20 +297,13 @@ fn github_project() -> GithubProject {
         None => Default::default(),
     };
     let resolved = devkit_common::forge::resolve(&forge, &gh, ".", None);
-    let board = match (gh.status_source(), &gh.project) {
-        (StatusSource::Project, Some(project)) => project
-            .owner
-            .clone()
-            .or_else(|| {
-                resolved
-                    .repos
-                    .issues()
-                    .ok()
-                    .map(|repo| repo.owner().to_string())
-            })
-            .map(|owner| (owner, project.number)),
-        _ => None,
-    };
+    let issues_owner = resolved.repos.issues().map(Repo::owner).unwrap_or_default();
+    let board = gh
+        .project
+        .as_ref()
+        .filter(|_| gh.status_source() == StatusSource::Project)
+        .map(|project| (project.owner_or(issues_owner).to_string(), project.number))
+        .filter(|(owner, _)| !owner.is_empty());
     let host = resolved.repos.github_host().to_string();
     let repos = [resolved.repos.prs(), resolved.repos.issues()]
         .into_iter()

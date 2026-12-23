@@ -41,7 +41,7 @@ The link asks for these permissions:
 | `statuses` | read | read the commit statuses of a pull request |
 | `organization_projects` | write | move an issue's status on the `[github] project` board |
 
-It asks for `organization_projects` only when `[github] status_source` is `project` and the token's owner is the organization that owns the project. When another organization owns the project, the command says to make a token for that owner too. No fine-grained token reaches a project that a user account owns. For such a project the command says so first, and `status_source = "issue"` keeps status working.
+It asks for `organization_projects` only when `[github] status_source` is `project` and the token's owner is the organization that owns the project. When another organization owns the project, the command says to make a token for that owner too. That token cannot read private issues of another owner, so their status then stops working. No fine-grained token reaches a project that a user account owns. For such a project the command says so first, and `status_source = "issue"` keeps status working.
 
 GitHub offers no fine-grained permission for its Checks API. `pr list` reads check results together with commit statuses, so GitHub can refuse them to a fine-grained token.
 

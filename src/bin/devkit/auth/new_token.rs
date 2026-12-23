@@ -149,7 +149,7 @@ fn board_note(board: &Board, owner: &str) -> Option<String> {
             "The user account {holder} owns project {number}, and a fine-grained token cannot reach a user's project. Set `status_source = \"issue\"` under `[github]` to keep status working."
         )),
         _ if !holder.eq_ignore_ascii_case(owner) => Some(format!(
-            "{holder} owns project {number}, so its status needs a token for that owner too: `devkit auth github --new --owner {holder}`."
+            "{holder} owns project {number}, so its status needs a token for that owner too: `devkit auth github --new --owner {holder}`. That token cannot read private issues of another owner, and their status then stops working."
         )),
         Ok(OwnerKind::Organization) => None,
         Err(why) => Some(format!(
@@ -256,6 +256,7 @@ mod tests {
             page.to_string()
                 .contains("devkit auth github --new --owner planning")
         );
+        assert!(page.to_string().contains("private issues of another owner"));
     }
 
     #[test]
