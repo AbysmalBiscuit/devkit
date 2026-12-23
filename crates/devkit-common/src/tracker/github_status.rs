@@ -256,35 +256,17 @@ pub fn close_mutation(issue_id: &str, reason: CloseReason) -> String {
     )
 }
 
-/// Close issue `number` of `repo` for `reason`. It needs no `[github]
-/// project`: an issue's open state is its own, apart from any board.
-pub fn close_issue(repo: &Repo, number: u64, reason: CloseReason) -> Result<()> {
-    let api = Api::new(&repo.host);
-    let send = |query: &str| -> Result<Value> {
-        let resp = api.graphql_or_gh(query, Api::graphql_value)?;
-        check(&resp, api.token_source())?;
-        Ok(resp)
-    };
-    let id = parse_issue_id(
-        &send(&issue_id_query(&repo.slug, number))?,
-        &repo.slug,
-        number,
-    )?;
-    send(&close_mutation(&id, reason))
-        .with_context(|| format!("closing {}#{number}", repo.slug))?;
-    Ok(())
-}
-
 /// The status of issues in `repo`, kept in `project`'s single-select `field`.
+/// The project is needed only to move a status; closing an issue needs none.
 pub struct GithubWriter {
     repo: Repo,
     api: Api,
-    project: ProjectRef,
+    project: Option<ProjectRef>,
     field: String,
 }
 
 impl GithubWriter {
-    pub fn new(repo: Repo, project: ProjectRef, field: String) -> Self {
+    pub fn new(repo: Repo, project: Option<ProjectRef>, field: String) -> Self {
         let api = Api::new(&repo.host);
         GithubWriter {
             repo,
@@ -302,11 +284,17 @@ impl GithubWriter {
         Ok(resp)
     }
 
+    fn project(&self) -> Result<&ProjectRef> {
+        self.project.as_ref().context(
+            "set [github] project to the Projects v2 project that holds the issues' status",
+        )
+    }
+
     /// Read the project and its status field, and confirm it holds every
     /// status the transitions name. In `from`, `*` and the empty string are
     /// patterns rather than options; `to` must always be an option.
     pub fn check_board(&self, transitions: &[(IssueEvent, &EventTransition)]) -> Result<()> {
-        let resp = self.send(&board_query(&self.repo.slug, &self.project, &self.field))?;
+        let resp = self.send(&board_query(&self.repo.slug, self.project()?, &self.field))?;
         let board = parse_board(&resp, &self.field)?;
         for (event, t) in transitions {
             for from in t.from.iter().filter(|f| !matches!(f.trim(), "" | "*")) {
@@ -325,7 +313,7 @@ impl GithubWriter {
         let resp = self.send(&status_query(
             &self.repo.slug,
             n,
-            &self.project,
+            self.project()?,
             &self.field,
         ))?;
         parse_status(&resp, &self.field)
@@ -349,6 +337,21 @@ impl StatusWriter for GithubWriter {
     fn move_status(&self, id: &str, event: IssueEvent, t: &EventTransition) -> Result<Outcome> {
         let read = self.read(number(id, &self.repo.slug)?)?;
         apply(event, t, read.current.clone(), |to| self.write(&read, to))
+    }
+
+    fn can_move(&self) -> Result<()> {
+        self.project().map(|_| ())
+    }
+
+    /// Needs no `[github] project`: an issue's open state is its own, apart
+    /// from any board.
+    fn close(&self, id: &str, reason: CloseReason) -> Result<()> {
+        let slug = &self.repo.slug;
+        let number = number(id, slug)?;
+        let issue_id = parse_issue_id(&self.send(&issue_id_query(slug, number))?, slug, number)?;
+        self.send(&close_mutation(&issue_id, reason))
+            .with_context(|| format!("closing {slug}#{number}"))?;
+        Ok(())
     }
 }
 

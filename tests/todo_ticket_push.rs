@@ -137,6 +137,36 @@ fn cancel_closes_as_not_planned() {
 }
 
 #[test]
+fn cancel_closes_without_a_project() {
+    let s = pushing("", false);
+    let out = s.devkit(&["todo", "cancel", &ticket_id(&s)], &AGENT);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let close = mutation_at(&s, "closeIssue").expect("closeIssue sent");
+    assert!(s.mutations()[close].contains("stateReason: NOT_PLANNED"));
+    assert_eq!(mutation_at(&s, "updateProjectV2ItemFieldValue"), None);
+    assert_eq!(s.todo_for("o/r#65").status.kind(), StatusKind::Cancelled);
+}
+
+#[test]
+fn start_without_a_project_fails_naming_the_key() {
+    let s = pushing(
+        "\n[ticket.events.todo_start]\nto = \"In progress\"\n",
+        false,
+    );
+    tracker_shows(&s, issue(65, Some("Todo"), &[]));
+    assert!(s.sync(&[]).status.success());
+    let out = s.devkit(&["todo", "start", &ticket_id(&s)], &AGENT);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("[github] project") && stderr(&out).contains("is unchanged"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(s.mutations().is_empty(), "{:?}", s.mutations());
+    assert_eq!(s.todo_for("o/r#65").status, Status::Pending);
+}
+
+#[test]
 fn done_and_cancel_on_a_blocker_in_another_repository_stay_local() {
     for (verb, kind) in [
         ("done", StatusKind::Completed),

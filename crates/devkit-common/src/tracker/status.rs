@@ -7,10 +7,10 @@ use anyhow::{Context, Result, bail};
 use devkit_config::{EventTransition, GithubConfig, IssueEvent, TrackerKind};
 use serde_json::Value;
 
-use super::{github_status::GithubWriter, linear_status::LinearWriter};
+use super::{github_status::GithubWriter, linear_status::LinearWriter, tickets::CloseReason};
 use crate::forge::Repos;
 
-/// Moves one tracker's issue status.
+/// Closes one tracker's tickets and moves their status.
 #[ambassador::delegatable_trait]
 pub trait StatusWriter {
     /// Read the issue's status and move it as `event`'s transition `t`
@@ -18,6 +18,14 @@ pub trait StatusWriter {
     /// tracker lacks is an error naming `[ticket.events.<event>] to` and
     /// listing the names the tracker has.
     fn move_status(&self, id: &str, event: IssueEvent, t: &EventTransition) -> Result<Outcome>;
+
+    /// Whether this writer can move a status, or an error naming the config
+    /// key that move needs. It reads no tracker, and [`close`](Self::close)
+    /// does not depend on it.
+    fn can_move(&self) -> Result<()>;
+
+    /// Close the ticket for `reason`, apart from any status move.
+    fn close(&self, id: &str, reason: CloseReason) -> Result<()>;
 }
 
 /// What [`StatusWriter::move_status`] did.
@@ -82,7 +90,9 @@ pub fn same_status(a: &str, b: &str) -> bool {
 }
 
 /// The writer for a tracker of `kind`, or an error naming the key that would
-/// supply one. Under Linear the `[github]` keys play no part.
+/// supply one. A GitHub writer without `[github] project` still closes;
+/// [`StatusWriter::can_move`] names the missing key. Under Linear the
+/// `[github]` keys play no part.
 pub fn writer_for(kind: TrackerKind, github: &GithubConfig, repos: &Repos) -> Result<Writer> {
     writer_with_key(kind, github, repos, || {
         crate::secrets::resolve("LINEAR_API_KEY")
@@ -101,16 +111,11 @@ fn writer_with_key(
                 .context("no LINEAR_API_KEY in the environment or ~/.config/devkit/secrets.toml")?;
             Ok(Writer::Linear(LinearWriter::new(key)))
         }
-        TrackerKind::Github => {
-            let project = github.project.clone().context(
-                "set [github] project to the Projects v2 project that holds the issues' status",
-            )?;
-            Ok(Writer::Github(GithubWriter::new(
-                repos.issues()?.clone(),
-                project,
-                github.status_field().to_string(),
-            )))
-        }
+        TrackerKind::Github => Ok(Writer::Github(GithubWriter::new(
+            repos.issues()?.clone(),
+            github.project.clone(),
+            github.status_field().to_string(),
+        ))),
         TrackerKind::None => {
             bail!("no tracker resolves to hold the status; set [tracker] kind")
         }
@@ -303,6 +308,14 @@ mod tests {
                 Ok(())
             })
         }
+
+        fn can_move(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn close(&self, id: &str, _: CloseReason) -> Result<()> {
+            panic!("no close of {id} expected")
+        }
     }
 
     #[test]
@@ -374,11 +387,25 @@ mod tests {
                 .expect("no writer")
                 .to_string()
         };
-        assert!(err(TrackerKind::Github, GithubConfig::default()).contains("[github] project"));
         assert!(err(TrackerKind::Linear, github_with_project()).contains("LINEAR_API_KEY"));
         assert!(err(TrackerKind::None, github_with_project()).contains("[tracker] kind"));
         let github = github_with_project();
         let w = writer_with_key(TrackerKind::Github, &github, &repos(&github), || None);
         assert!(matches!(w, Ok(Writer::Github(_))));
+    }
+
+    #[test]
+    fn a_github_writer_without_a_project_refuses_only_the_move() {
+        let github = GithubConfig {
+            issues_repo: Some("o/r".into()),
+            ..Default::default()
+        };
+        let w = writer_with_key(TrackerKind::Github, &github, &repos(&github), || None).unwrap();
+        let e = w.can_move().unwrap_err().to_string();
+        assert!(e.contains("[github] project"), "{e}");
+
+        let github = github_with_project();
+        let w = writer_with_key(TrackerKind::Github, &github, &repos(&github), || None).unwrap();
+        w.can_move().unwrap();
     }
 }
