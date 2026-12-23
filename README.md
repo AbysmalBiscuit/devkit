@@ -92,9 +92,9 @@ bash, zsh, fish, elvish, nushell, and powershell. `--all` emits one file coverin
 - `$LINEAR_WORKSPACE` enables clickable Linear issue links in `workspace status`
 - `$SLACK_TOKEN` lets `devkit pr review` post the reviewer message directly; without it the command emits a `SlackIntent` JSON object
 
-Each of these resolves env-first, then from `~/.config/devkit/secrets.toml`. Run `devkit auth <linear|slack>` to store them, or `devkit doctor` to check them.
+Each of these resolves env-first, then from `~/.config/devkit/secrets.toml`. Run `devkit auth <linear|slack|github>` to store them, or `devkit doctor` to check them.
 
-GitHub authenticates separately and devkit stores nothing: `$GH_TOKEN`, then `$GITHUB_TOKEN`, then `gh auth token`, so `gh auth login` alone is enough. `devkit auth github` reports which of the three is in effect and whose account it belongs to. The GitHub tracker uses the same chain.
+GitHub works with `gh auth login` alone. devkit takes the first token it finds: `$GH_TOKEN` or `$GITHUB_TOKEN`, a token stored for the repository's owner, then `gh auth token`. The token of `gh` is usually broad, so `devkit auth github --token -` stores a fine-grained one for one owner. `devkit auth github` reports which source is in effect and whose account it belongs to. [`docs/configuration.md`](docs/configuration.md#secrets) says what a stored token does and does not limit.
 
 ## Troubleshooting
 

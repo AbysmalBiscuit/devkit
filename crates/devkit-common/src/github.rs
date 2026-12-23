@@ -1,20 +1,13 @@
 //! Direct GitHub REST/GraphQL access over [`crate::http::client`], for
 //! github.com and GitHub Enterprise Server alike.
 //!
-//! Auth reuses whatever `gh` already relies on for the host: `GH_TOKEN` or
-//! `GITHUB_TOKEN` for github.com, `GH_ENTERPRISE_TOKEN` or
-//! `GITHUB_ENTERPRISE_TOKEN` for any other host, else the token
-//! `gh auth token --hostname <host>` prints (spawned once per host and cached).
-//! No credential is stored by devkit. When no token resolves, [`Api::token`]
-//! returns `None` and callers fall back to their `gh` path.
+//! The `token` module decides which token a request carries. When none
+//! resolves, [`Api::token`] returns `None` and callers fall back to their `gh`
+//! path.
 
 use std::{
-    collections::HashMap,
     fmt,
-    sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use anyhow::{Context, Result};
@@ -22,82 +15,48 @@ pub use reqwest::Method;
 use serde_json::Value;
 
 use crate::{
-    forge::remote::same_host,
+    forge::{Repo, remote::same_host},
     http::{self, StatusCode, client},
 };
+
+mod token;
+
+use token::token_vars;
+pub use token::{TokenSource, env_override};
 
 const UA: &str = "devkit";
 
 /// The public host, whose API lives on its own `api.` subdomain.
 pub const GITHUB_COM: &str = "github.com";
 
-/// Where the GitHub token devkit sends was found. `Env` names the variable so
-/// a report can print it; `Gh` means `gh auth token` produced it, which is the
-/// only case where gh's active account is also devkit's identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TokenSource {
-    Env(&'static str),
-    Gh,
-    None,
-}
-
-/// The variables `gh` reads a token from for `host`, in its own order.
-fn token_vars(host: &str) -> [&'static str; 2] {
-    if same_host(host, GITHUB_COM) {
-        ["GH_TOKEN", "GITHUB_TOKEN"]
-    } else {
-        ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
-    }
-}
-
-fn resolve_token(host: &str) -> (Option<String>, TokenSource) {
-    for key in token_vars(host) {
-        if let Ok(v) = std::env::var(key) {
-            let v = v.trim().to_string();
-            if !v.is_empty() {
-                return (Some(v), TokenSource::Env(key));
-            }
-        }
-    }
-    // `--hostname` is explicit: with `GH_HOST` set, an unqualified call
-    // returns another host's token, which would then be sent here.
-    let gh = crate::cmd::capture("gh", &["auth", "token", "--hostname", host], None)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    match gh {
-        Some(v) => (Some(v), TokenSource::Gh),
-        None => (None, TokenSource::None),
-    }
-}
-
-type Resolution = (Option<String>, TokenSource);
-
-/// Token and source for `host`, resolved exactly once per process and host.
-/// Both [`Api::token`] and [`Api::token_source`] read this same cache so the
-/// two can never disagree about where a token came from.
-fn resolved(host: &str) -> &'static Resolution {
-    static T: OnceLock<Mutex<HashMap<String, &'static Resolution>>> = OnceLock::new();
-    let key = host.to_ascii_lowercase();
-    let mut cache = T.get_or_init(Default::default).lock().expect("token cache");
-    if let Some(r) = cache.get(&key) {
-        return r;
-    }
-    let r: &'static Resolution = Box::leak(Box::new(resolve_token(host)));
-    cache.insert(key, r);
-    r
-}
-
 /// One GitHub host's API: github.com, or a GitHub Enterprise Server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Api {
     host: String,
+    owner: Option<String>,
 }
 
 impl Api {
+    /// For requests about no repository, which never carry a stored token.
     pub fn new(host: &str) -> Api {
         Api {
             host: host.to_string(),
+            owner: None,
+        }
+    }
+
+    /// For requests about `repo`, which may carry the token stored for its
+    /// owner.
+    pub fn for_repo(repo: &Repo) -> Api {
+        Api::for_owner(&repo.host, repo.owner())
+    }
+
+    /// For requests about what `owner` holds on `host`, which may carry the
+    /// token stored for it.
+    pub fn for_owner(host: &str, owner: &str) -> Api {
+        Api {
+            host: host.to_string(),
+            owner: Some(owner.to_string()),
         }
     }
 
@@ -129,29 +88,36 @@ impl Api {
         }
     }
 
-    /// The token for this host, or `None` when neither the environment nor
-    /// `gh` has one. Callers then use their `gh` fallback.
+    /// The token for this host and owner, or `None` when neither the
+    /// environment, a stored token nor `gh` has one. Callers then use their
+    /// `gh` fallback.
     pub fn token(&self) -> Option<&'static str> {
-        resolved(&self.host).0.as_deref()
+        token::resolved(&self.host, self.owner.as_deref())
+            .0
+            .as_deref()
     }
 
     /// Where [`Api::token`] came from, from the same resolution it reads.
     pub fn token_source(&self) -> TokenSource {
-        resolved(&self.host).1
+        token::resolved(&self.host, self.owner.as_deref()).1
+    }
+
+    /// Whether both send one token, which two owners can share.
+    pub fn same_token(&self, other: &Api) -> bool {
+        same_host(&self.host, &other.host) && self.token() == other.token()
     }
 
     /// How to give devkit a token for this host.
     pub fn token_hint(&self) -> String {
         let [a, b] = token_vars(&self.host);
         format!(
-            "set {a}/{b} or run `gh auth login --hostname {}`",
+            "set {a}/{b}, run `devkit auth github --token -`, or run `gh auth login --hostname {}`",
             self.host
         )
     }
 
-    fn bearer(&self) -> Result<String> {
+    fn require_token(&self) -> Result<&'static str> {
         self.token()
-            .map(|t| format!("Bearer {t}"))
             .with_context(|| format!("no GitHub token for {} ({})", self.host, self.token_hint()))
     }
 
@@ -163,18 +129,20 @@ impl Api {
     /// [`graphql_refused`] reads to tell a refusal from a rate limit.
     pub fn graphql_value(&self, query: &str) -> Result<Value> {
         unless_off(|| {
+            let token = self.require_token()?;
             let _span = devkit_timing::io_span("github graphql", "graphql").entered();
+            let source = self.token_source();
             let resp = client()
                 .post(self.graphql_url())
-                .header("Authorization", self.bearer()?)
+                .header("Authorization", format!("Bearer {token}"))
                 .header("User-Agent", UA)
                 .json(&serde_json::json!({ "query": query }))
                 .send()
-                .map_err(http::explain)?;
+                .map_err(|e| source.blame(http::explain(e)))?;
             let status = resp.status();
             if !status.is_success() {
                 let body = resp.text().unwrap_or_default().trim().to_string();
-                return Err(GraphqlStatus { status, body }.into());
+                return Err(source.blame(GraphqlStatus { status, body }.into()));
             }
             Ok(resp.json()?)
         })
@@ -187,7 +155,11 @@ impl Api {
         if let Some(errors) = v.get("errors").and_then(|e| e.as_array())
             && !errors.is_empty()
         {
-            anyhow::bail!("GitHub GraphQL error: {}", graphql_error_message(&v));
+            return Err(graphql_failure(
+                &errors[0],
+                "GitHub GraphQL error",
+                self.token_source(),
+            ));
         }
         Ok(v)
     }
@@ -200,7 +172,11 @@ impl Api {
         if accepts_partial(&v) {
             return Ok(v);
         }
-        anyhow::bail!("GitHub GraphQL error: {}", graphql_error_message(&v));
+        Err(graphql_failure(
+            &v["errors"][0],
+            "GitHub GraphQL error",
+            self.token_source(),
+        ))
     }
 
     /// Send `query` through `with_token` (one of the `graphql*` methods,
@@ -217,11 +193,22 @@ impl Api {
         }
     }
 
+    /// Run `gh <args...>` for this host and owner, with the stored token in the
+    /// variable `gh` reads when devkit would send one. Without one `gh` keeps
+    /// its own environment.
+    pub fn gh(&self, args: &[&str], cwd: Option<&str>) -> Result<String> {
+        match token::gh_env(&self.host, self.owner.as_deref()) {
+            None => crate::cmd::capture("gh", args, cwd),
+            Some(var) => crate::cmd::capture_env("gh", args, cwd, &[var])
+                .map_err(|e| self.token_source().blame(e)),
+        }
+    }
+
     /// Send `query` with `gh api graphql --hostname <host>`, returning what
     /// `gh` prints.
     pub fn gh_graphql(&self, query: &str) -> Result<Value> {
         unless_off(|| {
-            crate::cmd::gh_json(
+            crate::cmd::parse_gh_json(&self.gh(
                 &[
                     "api",
                     "graphql",
@@ -230,8 +217,8 @@ impl Api {
                     "-f",
                     &format!("query={query}"),
                 ],
-                ".",
-            )
+                Some("."),
+            )?)
         })
     }
 
@@ -241,10 +228,22 @@ impl Api {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Option<Value>> {
+        let token = self.require_token()?;
+        self.rest_with(token, method, path, body)
+            .map_err(|e| self.token_source().blame(e))
+    }
+
+    fn rest_with(
+        &self,
+        token: &str,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Option<Value>> {
         let _span = devkit_timing::io_span("github REST", path).entered();
         let mut req = client()
             .request(method, format!("{}{path}", self.rest_base()))
-            .header("Authorization", self.bearer()?)
+            .header("Authorization", format!("Bearer {token}"))
             .header("User-Agent", UA)
             .header("Accept", "application/vnd.github+json");
         if let Some(body) = body {
@@ -315,7 +314,7 @@ impl Api {
         .into();
         args.extend(gh_fields(body)?);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        match crate::cmd::capture("gh", &refs, None) {
+        match self.gh(&refs, None) {
             Ok(out) => Ok(Some(json_or_null(&out)?)),
             Err(e) if crate::cmd::failed_stderr(&e).is_some_and(|s| s.contains("(HTTP 404)")) => {
                 Ok(None)
@@ -525,12 +524,44 @@ fn gh_fields(body: Option<&Value>) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn graphql_error_message(v: &Value) -> &str {
-    v.get("errors")
-        .and_then(|e| e.as_array())
-        .and_then(|e| e.first())
-        .and_then(|e| e["message"].as_str())
-        .unwrap_or("unknown GraphQL error")
+/// The error for one entry of a GraphQL response's `errors`: `what`, then
+/// GitHub's message, naming the stored token when GitHub denied it.
+pub fn graphql_failure(error: &Value, what: &str, source: TokenSource) -> anyhow::Error {
+    let message = error["message"].as_str().unwrap_or("unknown error");
+    let err = anyhow::anyhow!("{what}: {message}");
+    if matches!(
+        error["type"].as_str(),
+        Some("FORBIDDEN" | "INSUFFICIENT_SCOPES")
+    ) {
+        source.named(err)
+    } else {
+        source.blame(err)
+    }
+}
+
+/// The login `token` belongs to on `host`, as GitHub answers for it. No other
+/// token is sent, and `gh` is not asked.
+pub fn validate(host: &str, token: &str) -> Result<String> {
+    let user = Api::new(host)
+        .rest_with(token, Method::GET, "/user", None)?
+        .context("GitHub returned 404 for /user")?;
+    let login = user["login"]
+        .as_str()
+        .context("GitHub's /user response has no login")?;
+    Ok(login.to_string())
+}
+
+/// The positions of `apis` grouped by the token each sends, in first-seen
+/// order, so no request carries a token stored for another owner's repository.
+pub fn by_token(apis: impl IntoIterator<Item = Api>) -> Vec<(Api, Vec<usize>)> {
+    let mut groups: Vec<(Api, Vec<usize>)> = Vec::new();
+    for (i, api) in apis.into_iter().enumerate() {
+        match groups.iter_mut().find(|(group, _)| group.same_token(&api)) {
+            Some((_, positions)) => positions.push(i),
+            None => groups.push((api, vec![i])),
+        }
+    }
+    groups
 }
 
 /// Whether a GraphQL response envelope is a usable answer: no errors at all,

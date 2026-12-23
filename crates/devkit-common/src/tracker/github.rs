@@ -16,8 +16,8 @@ use super::{
     tickets::SyncedTicket,
 };
 use crate::{
-    forge::{Repo, remote::same_host, rest::encode},
-    github::{Api, Method, each, graphql_refused},
+    forge::{Repo, locate_on, remote::same_host, rest::encode},
+    github::{Api, Method, by_token, each, graphql_refused},
 };
 
 /// GitHub's `(state, stateReason)` pair, in devkit's vocabulary.
@@ -801,7 +801,7 @@ pub struct GithubTracker {
 
 impl GithubTracker {
     pub fn new(repo: Repo) -> GithubTracker {
-        let api = Api::new(&repo.host);
+        let api = Api::for_repo(&repo);
         GithubTracker {
             repo,
             api,
@@ -999,13 +999,29 @@ impl Tracker for GithubTracker {
     }
 
     fn issues_for_prs(&self, urls: &[String]) -> HashMap<String, Vec<String>> {
+        let api_for = |url: &String| {
+            locate_on(url, &self.repo.host, "/pull/")
+                .and_then(|locator| locator.repo)
+                .map_or_else(
+                    || Api::new(&self.repo.host),
+                    |slug| {
+                        Api::for_repo(&Repo {
+                            host: self.repo.host.clone(),
+                            slug,
+                        })
+                    },
+                )
+        };
         let mut out = HashMap::new();
-        for (query, aliases) in issues_for_prs_queries(urls) {
-            match self.api.graphql(&query) {
-                Ok(resp) => out.extend(parse_issues_for_prs(&resp, &aliases, &self.repo.slug)),
-                Err(e) => {
-                    eprintln!("GitHub PR-link lookup failed: {e:#}");
-                    break;
+        for (api, positions) in by_token(urls.iter().map(api_for)) {
+            let group: Vec<String> = positions.iter().map(|&i| urls[i].clone()).collect();
+            for (query, aliases) in issues_for_prs_queries(&group) {
+                match api.graphql(&query) {
+                    Ok(resp) => out.extend(parse_issues_for_prs(&resp, &aliases, &self.repo.slug)),
+                    Err(e) => {
+                        eprintln!("GitHub PR-link lookup failed: {e:#}");
+                        break;
+                    }
                 }
             }
         }

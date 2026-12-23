@@ -2710,7 +2710,7 @@
             }
           ],
           "default": null,
-          "description": "Force a tracker instead of detecting one. Detection also decides when\nno config resolves: outside any devkit project, or when the config\nfails to load. Every `ticket`, `workspace` and `pr` command and the\n`ticket.status` MCP action read it. `github` authenticates through\n`gh auth login`, `GH_TOKEN` or `GITHUB_TOKEN`; under it a bare\nnumber is a PR, since issues and PRs share one numbering, and with\nno resolvable `[github] issues_repo` the project runs with no\ntracker. `none` declares no issue states, so a merged PR and a clean\ntree finish a worktree. Detection that finds nothing is different:\nit holds that verdict open, because `workspace end`\ndeletes branches. `devkit doctor`'s `tracker` row shows which tracker\nresolved and why."
+          "description": "Force a tracker instead of detecting one. Detection also decides when\nno config resolves: outside any devkit project, or when the config\nfails to load. Every `ticket`, `workspace` and `pr` command and the\n`ticket.status` MCP action read it. `github` authenticates through\n`GH_TOKEN` or `GITHUB_TOKEN`, a token `devkit auth github` stored, or\n`gh auth login`. Under it a bare number is a PR, since issues and PRs\nshare one numbering, and with no resolvable `[github] issues_repo` the\nproject runs with no tracker. `none` declares no issue states, so a\nmerged PR and a clean tree finish a worktree. Detection that finds\nnothing is different: it holds that verdict open, because `workspace\nend` deletes branches. `devkit doctor`'s `tracker` row shows which\ntracker resolved and why."
         }
       },
       "type": "object"

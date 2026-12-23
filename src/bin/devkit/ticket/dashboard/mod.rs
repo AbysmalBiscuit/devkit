@@ -97,10 +97,26 @@ pub fn run(args: DashboardArgs) -> Result<()> {
             devkit_common::secrets::resolve("LINEAR_API_KEY").unwrap_or_default()
         }
         devkit_common::tracker::TrackerKind::Github => {
-            devkit_common::github::Api::new(scope_forge.repos.github_host())
-                .token()
-                .unwrap_or_default()
-                .to_string()
+            let repos: Vec<_> = [scope_forge.repos.issues(), scope_forge.repos.prs()]
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect();
+            if repos.is_empty() {
+                devkit_common::github::Api::new(scope_forge.repos.github_host())
+                    .token()
+                    .unwrap_or_default()
+                    .to_string()
+            } else {
+                repos
+                    .into_iter()
+                    .map(|repo| {
+                        devkit_common::github::Api::for_repo(repo)
+                            .token()
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
         }
         devkit_common::tracker::TrackerKind::None => String::new(),
     };
@@ -141,7 +157,8 @@ pub fn run(args: DashboardArgs) -> Result<()> {
             let hint = match kind {
                 devkit_common::tracker::TrackerKind::Linear => "set LINEAR_API_KEY",
                 devkit_common::tracker::TrackerKind::Github => {
-                    "set GH_TOKEN/GITHUB_TOKEN or run `gh auth login`"
+                    "set GH_TOKEN/GITHUB_TOKEN, run `devkit auth github --token -`, \
+                     or run `gh auth login`"
                 }
                 devkit_common::tracker::TrackerKind::None => "set [tracker] kind",
             };

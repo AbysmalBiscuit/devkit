@@ -3,6 +3,7 @@
 ```sh
 devkit auth <linear|slack> [--token <value>]   # validate + store a credential
 devkit auth github                             # report the GitHub identity devkit would use
+devkit auth github --token - [--owner <owner>]   # validate + store a token for one owner
 devkit doctor [--json]                         # check configured credentials + diagnostics
 devkit brief [--pins-only|--if-changed]        # compact project brief
 devkit schema                                  # JSON Schema for devkit.toml, to stdout
@@ -19,11 +20,15 @@ devkit schema init [<path>]                    # point a devkit.toml at the publ
 
 One row per credential (source `env`/`file`/`unset`, and live validity), plus a `config` row and, when tasks are configured, a `tasks` row naming each one `devrun task` would refuse and why. It exits non-zero when a set credential fails validation, a `devkit.toml` exists that does not load, or a task is refused; no `devkit.toml` at all is fine. It also warns about installed binaries older than the newest plugin checkout, servers running outside devrun, baselines nothing references, unreferenced docs checkouts, and missing or foreign old-name shims (a shim problem never changes the exit code). The `tracker` row names the tracker and whether `[tracker] kind` or detection chose it, and the `forge` row does the same for the forge and its host, warning when no forge was found or no token resolves. The `state_dir` row names devkit's state directory and fails doctor (exit 1) when neither `HOME` nor `XDG_STATE_HOME` is set, as do the `todo_replica` and `rules_source` rows that need it. The `harness_log` row shows the logging mode in force. The `global_excludes` row names each of `.devkit/`, `*.local` and `*.local.*` that git's global excludes file lacks, warns and points at `devkit install`, names the file to repair when it cannot be read as text, and never changes the exit code.
 
-## `auth github` reports, it stores nothing
+## `auth github`
 
-devkit keeps no GitHub credential of its own, because `gh auth login`, `GH_TOKEN` and `GITHUB_TOKEN` already cover it. Resolution order: `GH_TOKEN`, `GITHUB_TOKEN`, then `gh auth token`. On a project whose `[forge]` is a GitHub Enterprise host, the command reports that host instead, and the variables are `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN`.
+For a repository devkit takes the first token it finds: `GH_TOKEN`, `GITHUB_TOKEN`, the token stored for that host and owner, then `gh auth token`. On a project whose `[forge]` is a GitHub Enterprise host, the command works on that host, and the variables are `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN`.
 
-The command prints the identity behind the token devkit would send, names which of the three supplied it, then lists `gh`'s own accounts below. Those two can differ, and the token's identity is the one devkit uses. A `--token` passed here is refused rather than silently discarded.
+With no `--token` and no `--owner`, the command prints the identity behind the token devkit would send, names its source, then lists `gh`'s own accounts below. Those two can differ, and the token's identity is the one devkit uses. When the issues repository and the pull request repository resolve different tokens, it prints one identity for each. It never reads standard input.
+
+With `--token -`, the command reads the token from standard input, or prompts without echo on a terminal. With `--token <value>`, it uses the value given. With `--owner` and no `--token`, it prompts on a terminal, and elsewhere it fails at once and names `--token -`. The command then checks the token against GitHub and stores it in `secrets.toml` for the owner of the project's repository. `--owner` names another owner. A token GitHub refuses is not stored. A fine-grained token covers one owner, so store one for each owner. devkit never sends a stored token to another host or for another owner's repository. Every `gh` command devkit runs for a repository gets that repository's stored token. Requests about `[github] project` carry the token of the project's owner, which must also see the issue, so a private issue of another owner has no readable status.
+
+A stored token limits what devkit itself can do. It does not contain an agent that runs as the same user, because that agent can still run `gh auth token`.
 
 ## `brief`
 

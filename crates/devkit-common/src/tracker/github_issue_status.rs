@@ -209,7 +209,7 @@ pub struct IssueStatusWriter {
 
 impl IssueStatusWriter {
     pub fn new(repo: Repo, explicit: bool) -> Self {
-        let api = Api::new(&repo.host);
+        let api = Api::for_repo(&repo);
         Self {
             repo,
             api,

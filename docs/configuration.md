@@ -34,9 +34,16 @@ Credentials are **not** stored in `config.toml`. They resolve env-first, then fr
 linear_api_key   = "lin_api_..."
 linear_workspace = "adaptyv"
 slack_token      = "xoxb-..."
+
+[github_tokens."github.com"]
+acme = "github_pat_..."
 ```
 
-Resolution order for each credential is `$ENV` -> `secrets.toml` -> unset, so a shell export or a Doppler-injected variable always overrides the file. Populate the file with `devkit auth <linear|slack>` (it validates the token against the live API before saving) and inspect it with `devkit doctor`. GitHub has no entry: devkit uses the token `gh auth login`, `GH_TOKEN` or `GITHUB_TOKEN` supplies, and `devkit auth github` reports which. A GitLab or Forgejo forge reads `gitlab_token` or `forgejo_token` like any other key.
+Resolution order for each credential is `$ENV` -> `secrets.toml` -> unset, so a shell export or a Doppler-injected variable always overrides the file. Populate the file with `devkit auth <linear|slack|github>` (it validates the token against the live API before saving) and inspect it with `devkit doctor`. A GitLab or Forgejo forge reads `gitlab_token` or `forgejo_token` like any other key.
+
+A fine-grained GitHub token covers one owner, so `github_tokens` holds one for each host and owner. For a repository devkit takes the first token it finds: the environment (`GH_TOKEN` or `GITHUB_TOKEN`), the stored token for that host and owner, then `gh auth token`. The issues repository, the pull request repository, and the `[github] project` each resolve the token of their own owner, and every `gh` command devkit runs for a repository gets the stored token too. `devkit auth github --token -` stores a token for the owner of the project's repository, and `--owner` names another. Prefer `--token -` over `--token <value>`, because other processes can read a token on the command line and the shell history keeps it. For example, run `<password manager command> | devkit auth github --token -`. On a terminal, `--token -` prompts for the token.
+
+A stored token limits what devkit itself can do. It does not contain an agent that runs as the same user, because that agent can still run `gh auth token` or read `secrets.toml`.
 
 ## Editor support
 

@@ -100,22 +100,27 @@ impl ConfigOptions {
 enum Cmd {
     /// Store a token, report the GitHub identity, or sign in to Supabase.
     ///
-    /// Linear and Slack tokens are stored. Validates the credential before
-    /// writing it. GitHub stores nothing, since `gh auth login` or
-    /// `GH_TOKEN`/`GITHUB_TOKEN` already cover that credential; for
-    /// `github` this reports the identity behind whichever token resolves.
-    /// `supabase` signs in to the project `[rules.supabase]` names, in the
-    /// browser through a provider the project enables, by an emailed code
-    /// (`--email`), or with the email and password the secrets resolve to
-    /// (`--password`), and keeps the session for hooks.
+    /// Linear and Slack tokens are validated, then stored. For `github`,
+    /// `--token` stores a token for one repository owner. Without `--token` and
+    /// without `--owner`, the command reports the identity behind the token
+    /// that resolves. `supabase` signs in to the project
+    /// `[rules.supabase]` names, in the browser through a provider the project
+    /// enables, by an emailed code (`--email`), or with the email and password
+    /// the secrets resolve to (`--password`), and keeps the session for hooks.
     Auth {
-        /// Credential to validate and store, `github` to report identity, or
-        /// `supabase` to sign in to the rules API.
+        /// Credential to validate and store, `github` to store or report the
+        /// identity, or `supabase` to sign in to the rules API.
         provider: Provider,
-        /// Provide the token non-interactively instead of being prompted.
-        /// Refused for `github`, which stores nothing, and for `supabase`.
+        /// Provide the token non-interactively instead of being prompted. For
+        /// `github`, `-` reads it from standard input, or prompts on a
+        /// terminal; prefer it, since other processes can read a token on the
+        /// command line. Refused for `supabase`.
         #[arg(long)]
         token: Option<String>,
+        /// The account whose repositories the `github` token is for. Defaults
+        /// to the owner of the project's repository.
+        #[arg(long)]
+        owner: Option<String>,
         #[command(flatten)]
         supabase: auth::SupabaseLogin,
     },
@@ -553,8 +558,9 @@ fn main() -> Result<()> {
                 Cmd::Auth {
                     provider,
                     token,
+                    owner,
                     supabase,
-                } => auth::run(provider, token, supabase),
+                } => auth::run(provider, token, owner, supabase),
                 Cmd::Brief {
                     pins_only,
                     if_changed,

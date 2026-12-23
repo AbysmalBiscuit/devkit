@@ -3,7 +3,7 @@
 //! Split like `github.rs`: query builders and response parsers, tested over
 //! recorded responses, and a networked [`GithubWriter`] over them.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use devkit_config::{EventTransition, IssueEvent, ProjectRef};
 use serde_json::Value;
 
@@ -33,6 +33,15 @@ pub(super) fn board_fields(slug: &str, project: &ProjectRef, field: &str) -> Str
         po = Value::from(project.owner.as_deref().unwrap_or(repo_owner)),
         p = project.number,
         f = Value::from(field),
+    )
+}
+
+/// The API that reads and writes `project`, with the token of the project's own
+/// owner, which may not own `repo`.
+pub(super) fn board_api(repo: &Repo, project: &ProjectRef) -> Api {
+    Api::for_owner(
+        &repo.host,
+        project.owner.as_deref().unwrap_or_else(|| repo.owner()),
     )
 }
 
@@ -159,6 +168,12 @@ pub fn scope_remedy(source: TokenSource) -> anyhow::Error {
         TokenSource::Env(var) => anyhow!(
             "the GitHub token in {var} lacks the `project` scope; reissue {var} with `project`"
         ),
+        TokenSource::Stored(whose) => {
+            let owner = whose.rsplit('/').next().unwrap_or(whose);
+            anyhow!(
+                "the GitHub token stored for {whose} cannot use projects; store one that can with `devkit auth github --token - --owner {owner}`"
+            )
+        }
         TokenSource::Gh | TokenSource::None => {
             anyhow!("the GitHub token lacks the `project` scope; run `gh auth refresh -s project`")
         }
@@ -186,10 +201,11 @@ pub fn check(resp: &Value, source: TokenSource) -> Result<()> {
         .flatten()
         .find(|e| e["type"].as_str() != Some("NOT_FOUND"));
     match fatal {
-        Some(e) => bail!(
-            "GitHub GraphQL error: {}",
-            e["message"].as_str().unwrap_or("unknown error")
-        ),
+        Some(e) => Err(crate::github::graphql_failure(
+            e,
+            "GitHub GraphQL error",
+            source,
+        )),
         None => Ok(()),
     }
 }
@@ -260,17 +276,22 @@ pub fn close_mutation(issue_id: &str, reason: CloseReason) -> String {
 /// The project is needed only to move a status; closing an issue needs none.
 pub struct GithubWriter {
     repo: Repo,
+    /// For the project board.
     api: Api,
+    /// For the issue alone.
+    issues: Api,
     project: ProjectRef,
     field: String,
 }
 
 impl GithubWriter {
     pub fn new(repo: Repo, project: ProjectRef, field: String) -> Self {
-        let api = Api::new(&repo.host);
+        let api = board_api(&repo, &project);
+        let issues = Api::for_repo(&repo);
         GithubWriter {
             repo,
             api,
+            issues,
             project,
             field,
         }
@@ -281,13 +302,25 @@ impl GithubWriter {
             &self.api,
             &status_query(&self.repo.slug, n, &self.project, &self.field),
         )?;
-        parse_status(&resp, &self.field)
+        let read = parse_status(&resp, &self.field);
+        let hidden = resp
+            .pointer("/data/repository/issue")
+            .is_none_or(Value::is_null);
+        if hidden && !self.api.same_token(&self.issues) {
+            return read.with_context(|| {
+                format!(
+                    "the token for the project's owner cannot see {}#{n}",
+                    self.repo.slug
+                )
+            });
+        }
+        read
     }
 }
 
 /// Send `query` with the host's token, or through `gh` when none resolves,
 /// and fail on the errors [`check`] rejects.
-fn send(api: &Api, query: &str) -> Result<Value> {
+pub(super) fn send(api: &Api, query: &str) -> Result<Value> {
     let resp = api.graphql_or_gh(query, Api::graphql_value)?;
     check(&resp, api.token_source())?;
     Ok(resp)
@@ -352,7 +385,7 @@ impl StatusWriter for GithubWriter {
     }
 
     fn close(&self, id: &str, reason: CloseReason) -> Result<()> {
-        close_issue(&self.api, &self.repo, id, reason)
+        close_issue(&self.issues, &self.repo, id, reason)
     }
 }
 

@@ -119,7 +119,7 @@ pub struct GithubRelations {
 
 impl GithubRelations {
     pub fn new(repo: Repo) -> Self {
-        let api = Api::new(&repo.host);
+        let api = Api::for_repo(&repo);
         Self::with_transport(repo, move |query| {
             let source = api.token_source();
             let resp = api.graphql_or_gh(query, Api::graphql_value)?;
