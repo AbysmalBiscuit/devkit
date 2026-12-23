@@ -504,6 +504,37 @@ fn gh_denying_the_stored_token_names_it() {
     );
 }
 
+#[test]
+fn a_project_status_request_carries_the_projects_owner_token() {
+    const PROJECT_APP: &str = "\n[forge]\nkind = \"github\"\nrepo = \"acme/app\"\n\n[github]\nissues_repo = \"track/issues\"\nstatus_source = \"project\"\nproject = \"planning/3\"\n\n[tracker]\nkind = \"github\"\n\n[ticket.events.start]\nto = \"In progress\"\n";
+    let fake = ghfake::Fake::with_origin_and(PROJECT_APP, "git@github.com:acme/app.git");
+    store_owner_tokens(&fake, "github.com", &[
+        ("track", "tok-track"),
+        ("planning", "tok-planning"),
+    ]);
+    fake.gh_is_logged_in("tok-gh");
+    let api = stub::serve(vec![Route::new("POST", "/graphql", 403, GRAPHQL_REFUSED)]);
+    let started = fake.issue_with_env(&["event", "start", "65"], &[(API_ENV, &api.url())]);
+    let output = text(&started);
+
+    let board: Vec<_> = api
+        .requests()
+        .into_iter()
+        .filter(|r| r.path.starts_with("/graphql") && r.body.contains("projectV2"))
+        .collect();
+    assert!(
+        !board.is_empty(),
+        "no request read the project board: {output}"
+    );
+    for r in &board {
+        assert_eq!(
+            r.header("Authorization"),
+            Some("Bearer tok-planning"),
+            "{output}"
+        );
+    }
+}
+
 fn store_owner_tokens(fake: &ghfake::Fake, host: &str, tokens: &[(&str, &str)]) {
     let path = fake.secrets_file();
     std::fs::create_dir_all(path.parent().expect("secrets dir")).expect("create secrets dir");

@@ -16,7 +16,8 @@ use serde_json::{Map, Value as Json, json};
 use super::{
     github::{issue_path, parse_issue_url, rest_pages},
     github_status::{
-        add_item_mutation, parse_added_item, scope_error, scope_remedy, set_field_mutation,
+        add_item_mutation, board_api, parse_added_item, scope_error, scope_remedy,
+        set_field_mutation,
     },
     github_tickets::ticket_key,
     write::{
@@ -520,18 +521,54 @@ fn number(id: &str) -> Result<u64> {
         .with_context(|| format!("`{id}` is not a GitHub issue number"))
 }
 
+/// Split `decls` into the places a project item holds and every other place.
+fn split_decls(
+    decls: &BTreeMap<String, FieldDecl>,
+) -> (BTreeMap<String, FieldDecl>, BTreeMap<String, FieldDecl>) {
+    let (own, project): (BTreeMap<_, _>, BTreeMap<_, _>) = decls
+        .iter()
+        .map(|(name, d)| (name.clone(), d.clone()))
+        .partition(|(_, d)| {
+            !matches!(d.r#where, Some(Place::Project | Place::ProjectField { .. }))
+        });
+    (own, project)
+}
+
+/// Take the project's item and field values from `project`, a read of the
+/// same issue on the project owner's token, into `own`.
+fn merge_project_read(own: IssueFields, project: IssueFields) -> IssueFields {
+    IssueFields {
+        project_id: project.project_id,
+        item_id: project.item_id,
+        project_values: project.project_values,
+        ..own
+    }
+}
+
 /// The ticket fields and text of issues in `repo`, with project fields on
 /// `project`.
 pub struct GithubFieldWriter {
     repo: Repo,
     api: Api,
     project: Option<ProjectRef>,
+    board: Option<Api>,
 }
 
 impl GithubFieldWriter {
     pub fn new(repo: Repo, project: Option<ProjectRef>) -> Self {
         let api = Api::for_repo(&repo);
-        GithubFieldWriter { repo, api, project }
+        let board = project.as_ref().map(|p| board_api(&repo, p));
+        GithubFieldWriter {
+            repo,
+            api,
+            project,
+            board,
+        }
+    }
+
+    /// The API that reads and writes the project, with its owner's token.
+    fn board(&self) -> &Api {
+        self.board.as_ref().unwrap_or(&self.api)
     }
 
     fn query(&self, api: &Api, query: &str) -> Result<Json> {
@@ -543,10 +580,9 @@ impl GithubFieldWriter {
         Ok(resp)
     }
 
-    fn mutate(&self, query: &str) -> Result<Json> {
-        let source = self.api.token_source();
-        let resp = self
-            .api
+    fn mutate(&self, api: &Api, query: &str) -> Result<Json> {
+        let source = api.token_source();
+        let resp = api
             .graphql_or_gh(query, Api::graphql_value)
             .map_err(|e| with_scope_remedy(e, source))?;
         check_mutation(&resp, source)?;
@@ -581,11 +617,36 @@ impl GithubFieldWriter {
             .iter()
             .partition(|r| r.parse::<u64>().is_ok() || api_for_ref(r).same_token(&self.api));
         let same: BTreeSet<String> = same.into_iter().cloned().collect();
-        let resp = self.query(
-            &self.api,
-            &read_query(&self.repo.slug, number, decls, self.project.as_ref(), &same),
-        )?;
-        let mut fields = parse_read(&resp, &self.repo.slug)?;
+        let slug = &self.repo.slug;
+        let (own, project_decls) = split_decls(decls);
+        let mut fields = if self.board().same_token(&self.api) || project_decls.is_empty() {
+            let resp = self.query(
+                &self.api,
+                &read_query(slug, number, decls, self.project.as_ref(), &same),
+            )?;
+            parse_read(&resp, slug)?
+        } else {
+            let resp = self.query(&self.api, &read_query(slug, number, &own, None, &same))?;
+            let own = parse_read(&resp, slug)?;
+            let project = self
+                .query(
+                    self.board(),
+                    &read_query(
+                        slug,
+                        number,
+                        &project_decls,
+                        self.project.as_ref(),
+                        &BTreeSet::new(),
+                    ),
+                )
+                .and_then(|resp| parse_read(&resp, slug))
+                .with_context(|| {
+                    format!(
+                        "reading the [github] project fields of {slug}#{number} with the token for the project's owner"
+                    )
+                })?;
+            merge_project_read(own, project)
+        };
         for (api, positions) in by_token(other.iter().map(|key| api_for_ref(key))) {
             let group: Vec<&String> = positions.iter().map(|&i| other[i]).collect();
             let resp = self.query(&api, &foreign_refs_query(&group))?;
@@ -640,8 +701,9 @@ impl GithubFieldWriter {
         if let Some(i) = item {
             return Ok((project, i.clone()));
         }
-        let added =
-            parse_added_item(&self.mutate(&add_item_mutation(&project, &before.issue_id))?)?;
+        let added = parse_added_item(
+            &self.mutate(self.board(), &add_item_mutation(&project, &before.issue_id))?,
+        )?;
         *item = Some(added.clone());
         Ok((project, added))
     }
@@ -753,27 +815,36 @@ impl GithubFieldWriter {
             }
             Place::IssueType => {
                 if have.first() != want.first() {
-                    self.mutate(&issue_type_mutation(
-                        &before.issue_id,
-                        want.first().map(String::as_str),
-                    ))?;
+                    self.mutate(
+                        &self.api,
+                        &issue_type_mutation(&before.issue_id, want.first().map(String::as_str)),
+                    )?;
                 }
             }
             Place::Parent => match (want.first(), &before.parent) {
                 (Some(w), Some((n, _))) if *w == n.to_string() => {}
                 (Some(w), _) => {
                     let parent = self.node(before, w)?;
-                    self.mutate(&add_sub_issue_mutation(&parent, &before.issue_id, true))?;
+                    self.mutate(
+                        &self.api,
+                        &add_sub_issue_mutation(&parent, &before.issue_id, true),
+                    )?;
                 }
                 (None, Some((_, parent))) => {
-                    self.mutate(&remove_sub_issue_mutation(parent, &before.issue_id))?;
+                    self.mutate(
+                        &self.api,
+                        &remove_sub_issue_mutation(parent, &before.issue_id),
+                    )?;
                 }
                 (None, None) => {}
             },
             Place::BlockedBy => {
                 for a in &added {
                     let blocker = self.node(before, a)?;
-                    self.mutate(&blocked_by_mutation(&before.issue_id, &blocker, true))?;
+                    self.mutate(
+                        &self.api,
+                        &blocked_by_mutation(&before.issue_id, &blocker, true),
+                    )?;
                 }
                 for r in &removed {
                     let blocker = before
@@ -782,7 +853,10 @@ impl GithubFieldWriter {
                         .find(|(b, _)| b == *r)
                         .map(|(_, id)| id.clone())
                         .context("a blocker without a node id")?;
-                    self.mutate(&blocked_by_mutation(&before.issue_id, &blocker, false))?;
+                    self.mutate(
+                        &self.api,
+                        &blocked_by_mutation(&before.issue_id, &blocker, false),
+                    )?;
                 }
             }
             Place::Project => match (want.is_empty(), item.clone()) {
@@ -791,7 +865,7 @@ impl GithubFieldWriter {
                 }
                 (true, Some(i)) => {
                     let project = before.project_id.clone().context("no project id")?;
-                    self.mutate(&delete_item_mutation(&project, &i))?;
+                    self.mutate(self.board(), &delete_item_mutation(&project, &i))?;
                     *item = None;
                 }
                 (true, None) => {}
@@ -808,12 +882,12 @@ impl GithubFieldWriter {
                             Some(ty) => set_value_mutation(&project, &item, field, ty, v)?,
                             None => bail!("the field has no `type`"),
                         };
-                        self.mutate(&q)?;
+                        self.mutate(self.board(), &q)?;
                     }
                     None => {
                         if let Some(i) = item.clone() {
                             let project = before.project_id.clone().context("no project id")?;
-                            self.mutate(&clear_value_mutation(&project, &i, field))?;
+                            self.mutate(self.board(), &clear_value_mutation(&project, &i, field))?;
                         }
                     }
                 }
@@ -1290,5 +1364,46 @@ values = [{ name = "Defect", id = "bug" }, { name = "Feature", id = "enhancement
             "kind".to_string(),
             "Defect".to_string()
         )]);
+    }
+
+    #[test]
+    fn split_decls_keeps_project_places_apart() {
+        let (own, project) = split_decls(&decls());
+        assert_eq!(project.keys().map(String::as_str).collect::<Vec<_>>(), [
+            "estimate", "priority"
+        ]);
+        assert!(own.contains_key("labels") && own.contains_key("blocked_by"));
+        assert!(!own.contains_key("priority") && !own.contains_key("estimate"));
+    }
+
+    #[test]
+    fn merged_split_reads_match_one_combined_read() {
+        let issue_labels = json!({ "nodes": [{ "name": "bug" }] });
+        let items = json!({ "nodes": [{
+            "id": "PVTI_1",
+            "project": { "id": "PVT_1" },
+            "fieldValues": { "nodes": [
+                { "optionId": "opt_p1", "field": { "id": "PVTSSF_p" } },
+                { "number": 3, "field": { "id": "PVTF_e" } }
+            ] }
+        }] });
+        let combined = json!({ "data": {
+            "repository": { "issue": { "id": "I_1", "labels": issue_labels, "projectItems": items } },
+            "repositoryOwner": { "projectV2": { "id": "PVT_1" } }
+        } });
+        let own = json!({ "data": { "repository": { "issue": {
+            "id": "I_1", "labels": issue_labels
+        } } } });
+        let project = json!({ "data": {
+            "repository": { "issue": { "id": "I_1", "projectItems": items } },
+            "repositoryOwner": { "projectV2": { "id": "PVT_1" } }
+        } });
+        assert_eq!(
+            merge_project_read(
+                parse_read(&own, "o/r").unwrap(),
+                parse_read(&project, "o/r").unwrap()
+            ),
+            parse_read(&combined, "o/r").unwrap()
+        );
     }
 }

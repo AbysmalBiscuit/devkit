@@ -36,6 +36,15 @@ pub(super) fn board_fields(slug: &str, project: &ProjectRef, field: &str) -> Str
     )
 }
 
+/// The API that reads and writes `project`, with the token of the project's own
+/// owner, which may not own `repo`.
+pub(super) fn board_api(repo: &Repo, project: &ProjectRef) -> Api {
+    Api::for_owner(
+        &repo.host,
+        project.owner.as_deref().unwrap_or_else(|| repo.owner()),
+    )
+}
+
 /// One query reading the project's status field alone.
 pub fn board_query(slug: &str, project: &ProjectRef, field: &str) -> String {
     format!("query {{\n  {}\n}}", board_fields(slug, project, field))
@@ -267,17 +276,22 @@ pub fn close_mutation(issue_id: &str, reason: CloseReason) -> String {
 /// The project is needed only to move a status; closing an issue needs none.
 pub struct GithubWriter {
     repo: Repo,
+    /// For the project board.
     api: Api,
+    /// For the issue alone.
+    issues: Api,
     project: ProjectRef,
     field: String,
 }
 
 impl GithubWriter {
     pub fn new(repo: Repo, project: ProjectRef, field: String) -> Self {
-        let api = Api::for_repo(&repo);
+        let api = board_api(&repo, &project);
+        let issues = Api::for_repo(&repo);
         GithubWriter {
             repo,
             api,
+            issues,
             project,
             field,
         }
@@ -288,13 +302,25 @@ impl GithubWriter {
             &self.api,
             &status_query(&self.repo.slug, n, &self.project, &self.field),
         )?;
-        parse_status(&resp, &self.field)
+        let read = parse_status(&resp, &self.field);
+        let hidden = resp
+            .pointer("/data/repository/issue")
+            .is_none_or(Value::is_null);
+        if hidden && !self.api.same_token(&self.issues) {
+            return read.with_context(|| {
+                format!(
+                    "the token for the project's owner cannot see {}#{n}",
+                    self.repo.slug
+                )
+            });
+        }
+        read
     }
 }
 
 /// Send `query` with the host's token, or through `gh` when none resolves,
 /// and fail on the errors [`check`] rejects.
-fn send(api: &Api, query: &str) -> Result<Value> {
+pub(super) fn send(api: &Api, query: &str) -> Result<Value> {
     let resp = api.graphql_or_gh(query, Api::graphql_value)?;
     check(&resp, api.token_source())?;
     Ok(resp)
@@ -359,7 +385,7 @@ impl StatusWriter for GithubWriter {
     }
 
     fn close(&self, id: &str, reason: CloseReason) -> Result<()> {
-        close_issue(&self.api, &self.repo, id, reason)
+        close_issue(&self.issues, &self.repo, id, reason)
     }
 }
 

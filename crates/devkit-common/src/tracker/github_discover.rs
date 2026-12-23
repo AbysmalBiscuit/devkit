@@ -9,9 +9,12 @@ use anyhow::{Context, Result};
 use devkit_config::{EnumValue, FieldType, Person, Place, ProjectRef};
 use serde_json::Value as Json;
 
-use super::discover::{
-    Discovered, DiscoveredField, field_name, follow, id_name, id_name_taken_by_name, named, nodes,
-    partly, spellings, str_of, unfinished,
+use super::{
+    discover::{
+        Discovered, DiscoveredField, field_name, follow, id_name, id_name_taken_by_name, named,
+        nodes, partly, spellings, str_of, unfinished,
+    },
+    github_status::board_api,
 };
 use crate::{forge::Repo, github::Api};
 
@@ -278,27 +281,41 @@ pub fn fetch(
     people: &HashMap<String, Person>,
 ) -> Result<Discovered> {
     let api = Api::for_repo(repo);
-    let source = api.token_source();
-    let send = |query: &str| -> Result<Json> {
-        let resp = api.graphql_or_gh(query, Api::graphql_value)?;
-        super::github_status::check(&resp, source)?;
-        Ok(resp)
-    };
     let slug = &repo.slug;
-    let mut resp = send(&query(slug, project))?;
+    let project_api = project.map(|p| (p, board_api(repo, p)));
+    let mut resp = match &project_api {
+        Some((p, owner_api)) if !owner_api.same_token(&api) => {
+            let mut resp = send(&api, &query(slug, None))?;
+            let owner = send(owner_api, &format!("query {{ {} }}", board(slug, p, None)))?;
+            resp["data"]["repositoryOwner"] = owner
+                .pointer("/data/repositoryOwner")
+                .cloned()
+                .unwrap_or(Json::Null);
+            resp
+        }
+        _ => send(&api, &query(slug, project))?,
+    };
     for (name, args, fields, _) in LISTS {
         follow(&mut resp, &format!("/data/repository/{name}"), |after| {
-            send(&format!(
-                "query {{ {} }}",
-                repository(slug, &list(name, args, fields, Some(after)))
-            ))
+            send(
+                &api,
+                &format!(
+                    "query {{ {} }}",
+                    repository(slug, &list(name, args, fields, Some(after)))
+                ),
+            )
         })?;
     }
-    if let Some(p) = project {
+    if let Some((p, owner_api)) = &project_api {
         follow(
             &mut resp,
             "/data/repositoryOwner/projectV2/fields",
-            |after| send(&format!("query {{ {} }}", board(slug, p, Some(after)))),
+            |after| {
+                send(
+                    owner_api,
+                    &format!("query {{ {} }}", board(slug, p, Some(after))),
+                )
+            },
         )?;
     }
     let mut found = parse(&resp, status_field, people)?;
@@ -319,6 +336,13 @@ pub fn fetch(
         ));
     }
     Ok(found)
+}
+
+fn send(api: &Api, query: &str) -> Result<Json> {
+    let source = api.token_source();
+    let resp = api.graphql_or_gh(query, Api::graphql_value)?;
+    super::github_status::check(&resp, source)?;
+    Ok(resp)
 }
 
 #[cfg(test)]

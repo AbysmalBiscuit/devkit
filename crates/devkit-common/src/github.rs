@@ -48,9 +48,15 @@ impl Api {
     /// For requests about `repo`, which may carry the token stored for its
     /// owner.
     pub fn for_repo(repo: &Repo) -> Api {
+        Api::for_owner(&repo.host, repo.owner())
+    }
+
+    /// For requests about what `owner` holds on `host`, which may carry the
+    /// token stored for it.
+    pub fn for_owner(host: &str, owner: &str) -> Api {
         Api {
-            host: repo.host.clone(),
-            owner: Some(repo.owner().to_string()),
+            host: host.to_string(),
+            owner: Some(owner.to_string()),
         }
     }
 
@@ -96,10 +102,9 @@ impl Api {
         token::resolved(&self.host, self.owner.as_deref()).1
     }
 
-    /// Whether both send one token: a stored token's source names its host and
-    /// owner.
+    /// Whether both send one token, which two owners can share.
     pub fn same_token(&self, other: &Api) -> bool {
-        same_host(&self.host, &other.host) && self.token_source() == other.token_source()
+        same_host(&self.host, &other.host) && self.token() == other.token()
     }
 
     /// How to give devkit a token for this host.

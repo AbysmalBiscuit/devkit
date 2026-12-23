@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     forge::{Repo, rest::encode},
-    github::{Api, Method, TokenSource, each, graphql_refused},
+    github::{Api, Method, each, graphql_refused},
 };
 
 /// The board a sync reads statuses from: `[github] project` and its status
@@ -386,8 +386,34 @@ impl GithubTickets<'_> {
     /// Every open issue a rule selects, but those in one of `closed_names`,
     /// each once.
     pub fn find(&self, rules: &[MatchRule], closed_names: &[String]) -> Result<Vec<SyncedTicket>> {
+        let place = self.place()?;
+        let mut found = match place {
+            Some(StatusPlace::Project(b))
+                if !super::github_status::board_api(self.repo, &b.project).same_token(self.api) =>
+            {
+                // A token that cannot see the repository finds nothing without
+                // an error, so the search keeps the issues token and the board
+                // supplies statuses.
+                let keys: Vec<String> = self
+                    .search(rules, None)?
+                    .into_iter()
+                    .map(|t| t.key)
+                    .collect();
+                self.read(&keys)?
+            }
+            _ => self.search(rules, place)?,
+        };
+        found.retain(|t| !in_closed_name(t, closed_names));
+        Ok(found)
+    }
+
+    fn search(
+        &self,
+        rules: &[MatchRule],
+        place: Option<&StatusPlace>,
+    ) -> Result<Vec<SyncedTicket>> {
         let slug = &self.repo.slug;
-        let mut place = self.place()?;
+        let mut place = place;
         let mut found: Vec<SyncedTicket> = Vec::new();
         for rule in rules {
             let terms = search_terms(slug, rule)?;
@@ -415,7 +441,6 @@ impl GithubTickets<'_> {
                 }
             }
         }
-        found.retain(|t| !in_closed_name(t, closed_names));
         Ok(found)
     }
 
@@ -432,26 +457,21 @@ impl GithubTickets<'_> {
         }
         let mut out = Vec::new();
         for (repo, numbers) in by_repo {
-            let api = Api::for_repo(&Repo {
-                host: self.repo.host.clone(),
-                slug: repo.clone(),
-            });
-            // A stored token of another owner cannot read this project's board.
-            let repo_place = match place {
-                Some(StatusPlace::Project(_))
-                    if matches!(api.token_source(), TokenSource::Stored(_))
-                        && !api.same_token(self.api) =>
-                {
-                    None
+            let api = match place {
+                Some(StatusPlace::Project(b)) => {
+                    super::github_status::board_api(self.repo, &b.project)
                 }
-                other => other.cloned(),
+                _ => Api::for_repo(&Repo {
+                    host: self.repo.host.clone(),
+                    slug: repo.clone(),
+                }),
             };
             let tickets = GithubTickets {
                 repo: self.repo,
                 api: &api,
-                place: repo_place,
+                place: place.cloned(),
             };
-            out.extend(tickets.read_in(&repo, &numbers, tickets.place.as_ref())?);
+            out.extend(tickets.read_in(&repo, &numbers, place)?);
         }
         out.retain(|t| keys.iter().any(|k| k.eq_ignore_ascii_case(&t.key)));
         Ok(out)
@@ -496,7 +516,8 @@ impl GithubTickets<'_> {
             Some(StatusPlace::Project(b)) => {
                 let query =
                     super::github_status::board_query(&self.repo.slug, &b.project, &b.field);
-                let board = parse_board(&self.send(&query)?, &b.field)?;
+                let api = super::github_status::board_api(self.repo, &b.project);
+                let board = parse_board(&super::github_status::send(&api, &query)?, &b.field)?;
                 Ok(status_names(Some(&board)))
             }
             Some(StatusPlace::Issue { explicit }) => {

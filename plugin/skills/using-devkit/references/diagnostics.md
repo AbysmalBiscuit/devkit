@@ -26,7 +26,7 @@ For a repository devkit takes the first token it finds: `GH_TOKEN`, `GITHUB_TOKE
 
 With no token and no flag, the command prints the identity behind the token devkit would send, names its source, then lists `gh`'s own accounts below. Those two can differ, and the token's identity is the one devkit uses. When the issues repository and the pull request repository resolve different tokens, it prints one identity for each.
 
-With `--token`, or a token on standard input, the command checks the token against GitHub and stores it in `secrets.toml` for the owner of the project's repository. `--owner` names another owner. A token GitHub refuses is not stored. A fine-grained token covers one owner, so store one for each owner. devkit never sends a stored token to another host or for another owner's repository. Every `gh` command devkit runs for a repository gets that repository's stored token.
+With `--token`, or a token on standard input, the command checks the token against GitHub and stores it in `secrets.toml` for the owner of the project's repository. `--owner` names another owner. A token GitHub refuses is not stored. A fine-grained token covers one owner, so store one for each owner. devkit never sends a stored token to another host or for another owner's repository. Every `gh` command devkit runs for a repository gets that repository's stored token. Requests about `[github] project` carry the token of the project's owner, which must also see the issue, so a private issue of another owner has no readable status.
 
 A stored token limits what devkit itself can do. It does not contain an agent that runs as the same user, because that agent can still run `gh auth token`.
 
