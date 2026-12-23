@@ -397,6 +397,32 @@ github = "sweeper[bot]"
         std::fs::write(self.bin.path().join("auth_token.txt"), token).expect("write gh token");
     }
 
+    /// Put a browser opener on `PATH` that records the page it is given, and a
+    /// copy of `stdout.txt` as it stood then, under the run's `HOME`.
+    #[cfg(target_os = "linux")]
+    pub fn record_browser(&self) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let opener = self.bin.path().join("xdg-open");
+        std::fs::write(
+            &opener,
+            r#"#!/bin/sh
+cp "$HOME/stdout.txt" "$HOME/stdout_when_opened.txt" 2>/dev/null
+printf '%s' "$1" > "$HOME/opened.tmp"
+mv "$HOME/opened.tmp" "$HOME/opened.txt"
+"#,
+        )
+        .expect("write browser opener");
+        std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755))
+            .expect("make browser opener executable");
+    }
+
+    /// The page the fake browser was last given, or `None` when none opened.
+    #[cfg(target_os = "linux")]
+    pub fn opened_page(&self) -> Option<String> {
+        std::fs::read_to_string(self.state.path().join("opened.txt")).ok()
+    }
+
     /// Run `devkit issue <args…>` in the project, against the fake `gh`. Every
     /// GitHub credential is stripped so the run resolves no bearer token and
     /// takes its `gh` fallback for each lookup.

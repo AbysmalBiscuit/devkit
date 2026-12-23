@@ -19,6 +19,8 @@ const REQUIRE_REVIEWER: &str = "require_pr_reviewer = true";
 const GRAPHQL_REFUSED: &str = r#"{"message":"GitHub GraphQL is not available"}"#;
 const ACME_APP: &str = "\n[forge]\nkind = \"github\"\nrepo = \"acme/app\"\n\n[github]\nissues_repo = \"track/issues\"\nstatus_source = \"issue\"\n\n[tracker]\nkind = \"github\"\n\n[ticket.events.start]\nto = \"In progress\"\n";
 const PLANNING_STATUSES: &str = r#"[{"id":3,"name":"Todo","category":"planned"},{"id":4,"name":"In progress","category":"started"}]"#;
+const ACME_BOARD: &str = "\n[forge]\nkind = \"github\"\nrepo = \"acme/app\"\n\n[github]\nissues_repo = \"acme/app\"\nproject = 3\nstatus_source = \"project\"\n\n[tracker]\nkind = \"github\"\n";
+const PAGE: &str = "https://github.com/settings/personal-access-tokens/new?";
 
 #[test]
 fn a_token_github_accepts_is_stored_for_the_projects_owner() {
@@ -162,6 +164,304 @@ fn an_owner_without_a_token_fails_at_once_off_a_terminal() {
     assert!(
         !fake.secrets_file().exists(),
         "no secrets file may be created without a token: {output}"
+    );
+}
+
+#[test]
+fn new_prints_the_page_and_the_store_command_off_a_terminal() {
+    let fake = ghfake::Fake::without_pr("");
+    let api = ok_user();
+    let out = run_with_open_stdin(&fake, &["auth", "github", "--new"], &[(
+        API_ENV,
+        &api.url(),
+    )]);
+    let output = text(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    assert!(
+        out.status.success(),
+        "--new must succeed off a terminal: {output}"
+    );
+    let page = page_in(&stdout);
+    for part in [
+        "target_name=o",
+        "issues=write",
+        "pull_requests=write",
+        "contents=read",
+        "statuses=read",
+        "expires_in=",
+    ] {
+        assert!(page.contains(part), "the page must carry {part}: {page}");
+    }
+    assert!(
+        !page.contains("organization_projects"),
+        "a repository without a board must not ask for projects: {page}"
+    );
+    assert!(
+        stdout.contains("devkit auth github --token - --owner o"),
+        "stdout must name the command that stores the token: {output}"
+    );
+    assert!(
+        !fake.secrets_file().exists(),
+        "no secrets file may be created before a token is pasted: {output}"
+    );
+    assert!(
+        api.requests().is_empty(),
+        "no request may be sent before a token is pasted: {output}"
+    );
+}
+
+#[test]
+fn new_names_the_owner_given() {
+    let fake = ghfake::Fake::without_pr("");
+    let api = ok_user();
+    let out = run_with_open_stdin(&fake, &["auth", "github", "--new", "--owner", "Acme"], &[(
+        API_ENV,
+        &api.url(),
+    )]);
+    let output = text(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    assert!(
+        out.status.success(),
+        "--new must succeed off a terminal: {output}"
+    );
+    assert!(
+        page_in(&stdout).contains("target_name=Acme"),
+        "the page must name the owner given: {output}"
+    );
+    assert!(
+        stdout.contains("--token - --owner Acme"),
+        "stdout must store the token for the owner given: {output}"
+    );
+}
+
+#[test]
+fn new_asks_for_projects_when_an_organization_owns_the_board() {
+    let fake = ghfake::Fake::with_origin_and(ACME_BOARD, "git@github.com:acme/app.git");
+    let api = board_owner_is("Organization");
+    let out = run_with_open_stdin(&fake, &["auth", "github", "--new"], &[(
+        API_ENV,
+        &api.url(),
+    )]);
+    let output = text(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    assert!(
+        out.status.success(),
+        "--new must succeed off a terminal: {output}"
+    );
+    assert!(
+        page_in(&stdout).contains("organization_projects=write"),
+        "an organization's board needs project access on the page: {output}"
+    );
+}
+
+#[test]
+fn new_warns_that_no_token_reaches_a_users_board() {
+    let fake = ghfake::Fake::with_origin_and(ACME_BOARD, "git@github.com:acme/app.git");
+    let api = board_owner_is("User");
+    let out = run_with_open_stdin(&fake, &["auth", "github", "--new"], &[(
+        API_ENV,
+        &api.url(),
+    )]);
+    let output = text(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    assert!(
+        out.status.success(),
+        "--new must succeed off a terminal: {output}"
+    );
+    assert!(
+        !page_in(&stdout).contains("organization_projects"),
+        "a user's board takes no project access on the page: {output}"
+    );
+    let warning = stdout
+        .find("status_source = \"issue\"")
+        .expect("stdout must warn about the status source");
+    let page = stdout.find(PAGE).expect("stdout must print the page");
+    assert!(
+        warning < page,
+        "the warning must come before the page it applies to: {output}"
+    );
+}
+
+#[test]
+fn a_refused_token_does_not_stop_the_owner_read() {
+    let fake = ghfake::Fake::with_origin_and(ACME_BOARD, "git@github.com:acme/app.git");
+    fake.store_github_token("github.com", "acme", "tok-old");
+    let api = stub::serve(vec![
+        Route::new(
+            "GET",
+            "/users/acme",
+            401,
+            r#"{"message":"Bad credentials"}"#,
+        )
+        .once(),
+        Route::new("GET", "/users/acme", 200, r#"{"type":"Organization"}"#),
+    ]);
+    let out = run_with_open_stdin(&fake, &["auth", "github", "--new"], &[(
+        API_ENV,
+        &api.url(),
+    )]);
+    let output = text(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    assert!(
+        out.status.success(),
+        "--new must succeed off a terminal: {output}"
+    );
+    assert!(
+        page_in(&stdout).contains("organization_projects=write"),
+        "the owner read must still decide the page after a refused token: {output}"
+    );
+    let owner_read = api
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|r| r.path.starts_with("/users/acme"))
+        .expect("the owner must be read");
+    assert!(
+        owner_read.header("Authorization").is_none(),
+        "the owner read after a refusal must send no token: {output}"
+    );
+    assert!(
+        !output.contains("tok-old"),
+        "a refused token must not be printed: {output}"
+    );
+}
+
+#[test]
+fn new_takes_no_token_value() {
+    let fake = ghfake::Fake::without_pr("");
+    let out = run_with_open_stdin(&fake, &["auth", "github", "--new", "--token", "tok-o"], &[]);
+    let output = text(&out);
+
+    assert!(
+        !out.status.success(),
+        "--new must not take a token value: {output}"
+    );
+    assert!(
+        !fake.secrets_file().exists(),
+        "no secrets file may be created by a rejected --new: {output}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--new"),
+        "stderr must name the rejected flag: {output}"
+    );
+}
+
+/// The hidden prompt reads the controlling terminal, so `setsid --ctty` gives
+/// the run one of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pasted_token_is_checked_and_stored_for_the_owner_in_the_url() {
+    use std::{fs::File, io::Read};
+
+    let fake = ghfake::Fake::with_origin_and(ACME_BOARD, "git@github.com:acme/app.git");
+    fake.record_browser();
+    let api = board_owner_is("User");
+    let size = nix::pty::Winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let pair = nix::pty::openpty(&size, None).expect("open a pseudoterminal");
+    let base = fake.devkit_cmd();
+    let mut cmd = std::process::Command::new("setsid");
+    cmd.args(["--ctty", "--wait"])
+        .arg(base.get_program())
+        .args(["auth", "github", "--new"])
+        .current_dir(fake.project())
+        .env(API_ENV, api.url())
+        .stdin(pair.slave)
+        .stdout(File::create(fake.state().join("stdout.txt")).expect("create stdout.txt"))
+        .stderr(File::create(fake.state().join("stderr.txt")).expect("create stderr.txt"));
+    for (key, value) in base.get_envs() {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
+    let mut child = cmd.spawn().expect("spawn devkit under setsid");
+    drop(cmd);
+
+    let shown = || {
+        format!(
+            "stdout.txt:\n{}\nstderr.txt:\n{}",
+            std::fs::read_to_string(fake.state().join("stdout.txt")).unwrap_or_default(),
+            std::fs::read_to_string(fake.state().join("stderr.txt")).unwrap_or_default(),
+        )
+    };
+    let mut master = File::from(pair.master);
+    let mut seen = Vec::new();
+    let mut buf = [0_u8; 1024];
+    while !String::from_utf8_lossy(&seen).contains("Paste your GitHub token") {
+        let n = match master.read(&mut buf) {
+            Ok(n) if n > 0 => n,
+            Ok(_) => panic!("the terminal closed before the prompt:\n{}", shown()),
+            Err(e) => panic!("read the terminal: {e}\n{}", shown()),
+        };
+        seen.extend_from_slice(&buf[..n]);
+    }
+    // devkit leads the terminal's session, so its exit can kill an opener that
+    // still runs.
+    let deadline = Instant::now() + STDIN_DEADLINE;
+    while fake.opened_page().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "no browser page opened:\n{}",
+            shown()
+        );
+        std::thread::sleep(STDIN_POLL);
+    }
+    master
+        .write_all(b"tok-new\n")
+        .expect("type the token at the prompt");
+    let status = child.wait().expect("wait for devkit");
+
+    assert!(
+        status.success(),
+        "a pasted token must be accepted:\n{}",
+        shown()
+    );
+    assert_eq!(
+        stored(&fake, "github.com", "acme").as_deref(),
+        Some("tok-new"),
+        "the pasted token must be stored for the owner in the URL:\n{}",
+        shown()
+    );
+    assert_eq!(
+        last_user_auth(&api).as_deref(),
+        Some("Bearer tok-new"),
+        "the pasted token must be the one checked:\n{}",
+        shown()
+    );
+
+    let stdout = std::fs::read_to_string(fake.state().join("stdout.txt")).expect("read stdout");
+    let stderr = std::fs::read_to_string(fake.state().join("stderr.txt")).expect("read stderr");
+    let opened = fake.opened_page().expect("a page was opened");
+    assert_eq!(
+        opened.as_str(),
+        page_in(&stdout),
+        "the browser must get the page that stdout printed"
+    );
+    assert!(
+        opened.contains("target_name=acme"),
+        "the page must name the owner in the URL: {opened}"
+    );
+    let at_open = std::fs::read_to_string(fake.state().join("stdout_when_opened.txt"))
+        .expect("read the stdout copy taken when the page opened");
+    assert!(
+        at_open.contains("status_source = \"issue\""),
+        "the warning must be printed before the page opens: {at_open}"
+    );
+    assert!(
+        !stdout.contains("tok-new") && !stderr.contains("tok-new"),
+        "the pasted token must not be printed:\n{}",
+        shown()
     );
 }
 
@@ -664,6 +964,22 @@ fn user_answers(status: u16, body: &str) -> Stub {
 
 fn ok_user() -> Stub {
     user_answers(200, r#"{"login":"me"}"#)
+}
+
+fn board_owner_is(kind: &str) -> Stub {
+    let owner = format!(r#"{{"login":"acme","type":"{kind}"}}"#);
+    stub::serve(vec![
+        Route::new("GET", "/users/acme", 200, &owner),
+        Route::new("GET", "/user", 200, r#"{"login":"me"}"#),
+    ])
+}
+
+fn page_in(stdout: &str) -> &str {
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with(PAGE))
+        .unwrap_or_else(|| panic!("stdout must print the token page: {stdout}"))
 }
 
 fn last_user_auth(api: &Stub) -> Option<String> {

@@ -15,7 +15,7 @@ pub use reqwest::Method;
 use serde_json::Value;
 
 use crate::{
-    forge::{Repo, remote::same_host},
+    forge::{Repo, remote::same_host, rest::encode},
     http::{self, StatusCode, client},
 };
 
@@ -229,13 +229,13 @@ impl Api {
         body: Option<&Value>,
     ) -> Result<Option<Value>> {
         let token = self.require_token()?;
-        self.rest_with(token, method, path, body)
+        self.rest_with(Some(token), method, path, body)
             .map_err(|e| self.token_source().blame(e))
     }
 
     fn rest_with(
         &self,
-        token: &str,
+        token: Option<&str>,
         method: Method,
         path: &str,
         body: Option<&Value>,
@@ -243,9 +243,11 @@ impl Api {
         let _span = devkit_timing::io_span("github REST", path).entered();
         let mut req = client()
             .request(method, format!("{}{path}", self.rest_base()))
-            .header("Authorization", format!("Bearer {token}"))
             .header("User-Agent", UA)
             .header("Accept", "application/vnd.github+json");
+        if let Some(token) = token {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
         if let Some(body) = body {
             req = req.json(body);
         }
@@ -543,12 +545,45 @@ pub fn graphql_failure(error: &Value, what: &str, source: TokenSource) -> anyhow
 /// token is sent, and `gh` is not asked.
 pub fn validate(host: &str, token: &str) -> Result<String> {
     let user = Api::new(host)
-        .rest_with(token, Method::GET, "/user", None)?
+        .rest_with(Some(token), Method::GET, "/user", None)?
         .context("GitHub returned 404 for /user")?;
     let login = user["login"]
         .as_str()
         .context("GitHub's /user response has no login")?;
     Ok(login.to_string())
+}
+
+/// What kind of account owns repositories and projects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerKind {
+    User,
+    Organization,
+}
+
+/// Whether `owner` on `host` is a user or an organization. GitHub answers
+/// this without a token on a public host, so a missing or refused token does
+/// not stop the read.
+pub fn owner_kind(host: &str, owner: &str) -> Result<OwnerKind> {
+    let api = Api::for_owner(host, owner);
+    let path = format!("/users/{}", encode(owner));
+    let with_token = match api.token() {
+        Some(token) => api
+            .rest_with(Some(token), Method::GET, &path, None)
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let account = match with_token {
+        Some(account) => account,
+        None => api
+            .rest_with(None, Method::GET, &path, None)?
+            .with_context(|| format!("GitHub has no account {owner}"))?,
+    };
+    match account["type"].as_str() {
+        Some("User") => Ok(OwnerKind::User),
+        Some("Organization") => Ok(OwnerKind::Organization),
+        other => anyhow::bail!("GitHub reports the type of {owner} as {other:?}"),
+    }
 }
 
 /// The positions of `apis` grouped by the token each sends, in first-seen
