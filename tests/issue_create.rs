@@ -994,6 +994,7 @@ fn none_project_refuses_a_given_project_field_on_create_and_edit() {
     }
 }
 
+#[cfg(unix)]
 const DIRECT: &str = r#"
 [tracker]
 kind = "github"
@@ -1012,6 +1013,7 @@ type  = "string"
 where = "milestone"
 "#;
 
+#[cfg(unix)]
 const MILESTONES: &str = r#"[{"number":4,"title":"v1.0"},{"number":5,"title":"v2.0"}]"#;
 
 /// `devkit issue ARGS` with a token, GitHub answering from `api`, and a
