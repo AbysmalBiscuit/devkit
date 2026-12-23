@@ -78,6 +78,7 @@ pub fn run(args: DashboardArgs) -> Result<()> {
     let devkit_common::tracker::Selected {
         tracker: resolved,
         forge: scope_forge,
+        config,
         ..
     } = devkit_common::tracker::select(
         args.config.as_deref().map(std::path::Path::new),
@@ -103,10 +104,22 @@ pub fn run(args: DashboardArgs) -> Result<()> {
         }
         devkit_common::tracker::TrackerKind::None => String::new(),
     };
+    let status_source = match tracker.kind() {
+        devkit_common::tracker::TrackerKind::Github => Some(
+            config
+                .as_ref()
+                .map(|c| c.github.status_source())
+                .unwrap_or_else(|| devkit_config::GithubConfig::default().status_source()),
+        ),
+        devkit_common::tracker::TrackerKind::Linear | devkit_common::tracker::TrackerKind::None => {
+            None
+        }
+    };
     let scope = cache::CacheScope {
         tracker: tracker.kind(),
         repo: scope_repo,
         viewer,
+        status_source,
     };
 
     // --- Issues by status over time ---

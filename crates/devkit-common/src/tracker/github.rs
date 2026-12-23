@@ -5,12 +5,13 @@
 //! and a networked wrapper. Only the wrappers touch the network, so each parser
 //! tests against a recorded response and nothing here needs a token under test.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result};
 
 use super::{
     AssignedIssue, IssueDetails, IssueRef, PrRef, State, StateKind, Tracker, TrackerKind,
+    github_issue_status::{self, IssueStatus, field_missing, unavailable},
     github_tickets::{GithubTickets, StatusPlace},
     tickets::SyncedTicket,
 };
@@ -21,9 +22,9 @@ use crate::{
 
 /// GitHub's `(state, stateReason)` pair, in devkit's vocabulary.
 ///
-/// `OPEN` maps to `Started` rather than `Unstarted`: GitHub gives no signal
-/// separating a backlog issue from one in progress, and deriving one from
-/// assignee presence would invent bands the data cannot support.
+/// `OPEN` maps to `Started` rather than `Unstarted`. The pair alone gives no
+/// signal separating a backlog issue from one in progress; the issue's own
+/// status does, where a caller reads it.
 pub fn map_state(state: &str, reason: Option<&str>) -> State {
     let (kind, name) = match (state, reason) {
         ("OPEN", _) => (StateKind::Started, "Open"),
@@ -39,13 +40,47 @@ pub fn map_state(state: &str, reason: Option<&str>) -> State {
     }
 }
 
+/// The state of `issue`, which GitHub reports as `state` and `reason`. Where
+/// `place` is the issue itself, an open issue is in its own status, if it has
+/// one.
+fn issue_state(
+    issue: &serde_json::Value,
+    state: &str,
+    reason: Option<&str>,
+    place: Option<&StatusPlace>,
+) -> State {
+    let own = match place {
+        Some(StatusPlace::Issue { .. }) if state == "OPEN" => github_issue_status::read(issue),
+        _ => None,
+    };
+    own.map_or_else(|| map_state(state, reason), IssueStatus::into_open_state)
+}
+
+/// The state of a GraphQL issue node.
+fn graphql_state(v: &serde_json::Value, place: Option<&StatusPlace>) -> State {
+    issue_state(
+        v,
+        v["state"].as_str().unwrap_or(""),
+        v["stateReason"].as_str(),
+        place,
+    )
+}
+
+/// The status field a query asks for, given where statuses are read.
+fn status_fields(place: Option<&StatusPlace>) -> &'static str {
+    match place {
+        Some(StatusPlace::Issue { .. }) => github_issue_status::FIELDS,
+        Some(StatusPlace::Project(_) | StatusPlace::NoProject) | None => "",
+    }
+}
+
 // --- one issue over REST ----------------------------------------------------
 
 /// A REST issue's `state` and `state_reason`, which REST spells in lower case.
-fn rest_state(v: &serde_json::Value) -> State {
+fn rest_state(v: &serde_json::Value, place: Option<&StatusPlace>) -> State {
     let state = v["state"].as_str().unwrap_or("").to_uppercase();
     let reason = v["state_reason"].as_str().map(str::to_uppercase);
-    map_state(&state, reason.as_deref())
+    issue_state(v, &state, reason.as_deref(), place)
 }
 
 /// The details from a `GET /repos/{slug}/issues/{n}` body. `None` for a pull
@@ -68,7 +103,7 @@ pub fn parse_rest_issue(v: &serde_json::Value, id: &str) -> Option<IssueDetails>
         title: v["title"].as_str()?.to_string(),
         url: v["html_url"].as_str().unwrap_or("").to_string(),
         description: v["body"].as_str().unwrap_or("").to_string(),
-        state: rest_state(v).name,
+        state: rest_state(v, None).name,
         assignee: names("assignees", "login").join(", "),
         priority: String::new(),
         estimate: String::new(),
@@ -84,52 +119,59 @@ pub(super) fn issue_path(slug: &str, number: u64) -> String {
 
 // --- batched states ---------------------------------------------------------
 
-/// Build the batched GraphQL query for the given issue numbers, aliasing one
-/// `issue(number: …)` field per id. Ids that do not parse as a plain issue
-/// number are dropped: every alias rides in one request, so one malformed
-/// alias would cost the states of all the others. Returns `None` when no id
-/// survived.
-pub fn states_query(slug: &str, ids: &[String]) -> Option<(String, HashMap<String, String>)> {
+/// The alias of each issue number in a batched `issue(number: ...)` query, from
+/// alias `i{k}` to id. Ids that do not parse as a plain issue number are
+/// dropped: every alias rides in one request, so one malformed alias would
+/// cost the states of all the others.
+pub fn state_aliases(ids: &[String]) -> BTreeMap<String, String> {
+    ids.iter()
+        .filter(|id| id.parse::<u64>().is_ok())
+        .enumerate()
+        .map(|(k, id)| (format!("i{k}"), id.clone()))
+        .collect()
+}
+
+/// The batched GraphQL query that reads each aliased issue's state.
+pub fn states_query(
+    slug: &str,
+    aliases: &BTreeMap<String, String>,
+    place: Option<&StatusPlace>,
+) -> String {
     let (owner, name) = slug.split_once('/').unwrap_or((slug, ""));
-    let mut aliases = HashMap::new();
-    let mut parts = Vec::new();
-    for id in ids {
-        let Ok(n) = id.parse::<u64>() else { continue };
-        let alias = format!("i{}", parts.len());
-        aliases.insert(alias.clone(), id.clone());
-        parts.push(format!(
-            "{alias}: issue(number: {n}) {{ state stateReason }}"
-        ));
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    Some((
-        format!(
-            "query {{ repository(owner: {o}, name: {n}) {{ {parts} }} }}",
-            o = serde_json::Value::from(owner),
-            n = serde_json::Value::from(name),
-            parts = parts.join(" "),
-        ),
-        aliases,
-    ))
+    let fields = status_fields(place);
+    let parts: Vec<String> = aliases
+        .iter()
+        .filter_map(|(alias, id)| {
+            let n: u64 = id.parse().ok()?;
+            Some(format!(
+                "{alias}: issue(number: {n}) {{ state stateReason {fields} }}"
+            ))
+        })
+        .collect();
+    format!(
+        "query {{ repository(owner: {o}, name: {n}) {{ {parts} }} }}",
+        o = serde_json::Value::from(owner),
+        n = serde_json::Value::from(name),
+        parts = parts.join(" "),
+    )
 }
 
 /// From a `states_query` response: id -> state, keyed through `aliases`. An
 /// alias with no `state` (a deleted issue behind a stale number) has no entry.
 pub fn parse_states(
     resp: &serde_json::Value,
-    aliases: &HashMap<String, String>,
+    aliases: &BTreeMap<String, String>,
+    place: Option<&StatusPlace>,
 ) -> HashMap<String, State> {
     let mut out = HashMap::new();
     let Some(repo) = resp["data"]["repository"].as_object() else {
         return out;
     };
     for (alias, block) in repo {
-        let (Some(id), Some(state)) = (aliases.get(alias), block["state"].as_str()) else {
+        let (Some(id), Some(_)) = (aliases.get(alias), block["state"].as_str()) else {
             continue;
         };
-        out.insert(id.clone(), map_state(state, block["stateReason"].as_str()));
+        out.insert(id.clone(), graphql_state(block, place));
     }
     out
 }
@@ -348,7 +390,12 @@ pub(super) fn rest_pages(api: &Api, path: &str) -> Result<Vec<serde_json::Value>
 /// `filterBy.assignee` takes a concrete login: GitHub's `@me` shorthand exists
 /// only in `search`, not in `Repository.issues`, so the caller resolves the
 /// viewer's own login first rather than passing the repository owner.
-pub fn assigned_query(slug: &str, login: &str, after: Option<&str>) -> String {
+pub fn assigned_query(
+    slug: &str,
+    login: &str,
+    after: Option<&str>,
+    place: Option<&StatusPlace>,
+) -> String {
     let (owner, name) = slug.split_once('/').unwrap_or((slug, ""));
     let cursor = after
         .map(|c| format!(", after: {}", serde_json::Value::from(c)))
@@ -357,7 +404,7 @@ pub fn assigned_query(slug: &str, login: &str, after: Option<&str>) -> String {
         r#"query {{ repository(owner: {o}, name: {n}) {{
              issues(first: 20{cursor}, filterBy: {{ assignee: {login} }}) {{
                pageInfo {{ hasNextPage endCursor }}
-               nodes {{ number createdAt state stateReason
+               nodes {{ number createdAt state stateReason {fields}
                  timelineItems(first: 50, itemTypes: [CLOSED_EVENT, REOPENED_EVENT]) {{
                    pageInfo {{ hasNextPage endCursor }}
                    nodes {{ __typename
@@ -367,6 +414,7 @@ pub fn assigned_query(slug: &str, login: &str, after: Option<&str>) -> String {
         o = serde_json::Value::from(owner),
         n = serde_json::Value::from(name),
         login = serde_json::Value::from(login),
+        fields = status_fields(place),
     )
 }
 
@@ -414,6 +462,7 @@ fn rest_assigned(
     api: &Api,
     slug: &str,
     login: &str,
+    place: Option<&StatusPlace>,
     on_page: &mut dyn FnMut(usize),
 ) -> Result<Vec<AssignedIssue>> {
     let listed = rest_pages(
@@ -426,6 +475,9 @@ fn rest_assigned(
         .filter_map(|v| Some((v["number"].as_u64()?, v)))
         .collect();
     on_page(issues.len());
+    if rest_lacks_status(issues.iter().map(|(_, v)| *v)) {
+        report_unavailable(slug, place);
+    }
     let events = each(&issues, |(n, _)| {
         rest_pages(api, &format!("/repos/{slug}/issues/{n}/events"))
     });
@@ -433,12 +485,14 @@ fn rest_assigned(
         .iter()
         .zip(events)
         .map(|((n, v), events)| {
-            Ok(AssignedIssue {
+            let mut issue = AssignedIssue {
                 identifier: n.to_string(),
                 created_at: v["created_at"].as_str().unwrap_or("").to_string(),
-                state: rest_state(v),
+                state: rest_state(v, place),
                 history: events?.iter().filter_map(parse_rest_transition).collect(),
-            })
+            };
+            carry_current(&mut issue);
+            Ok(issue)
         })
         .collect()
 }
@@ -448,7 +502,10 @@ fn rest_assigned(
 /// with its parent, so a truncated inner list is reported as `(issue number,
 /// cursor)` rather than silently dropped — the caller fetches the rest with a
 /// follow-up per-issue query.
-pub fn parse_assigned(resp: &serde_json::Value) -> (Vec<AssignedIssue>, Vec<(String, String)>) {
+pub fn parse_assigned(
+    resp: &serde_json::Value,
+    place: Option<&StatusPlace>,
+) -> (Vec<AssignedIssue>, Vec<(String, String)>) {
     let mut issues = Vec::new();
     let mut more = Vec::new();
     for n in resp["data"]["repository"]["issues"]["nodes"]
@@ -477,11 +534,28 @@ pub fn parse_assigned(resp: &serde_json::Value) -> (Vec<AssignedIssue>, Vec<(Str
         issues.push(AssignedIssue {
             identifier: id,
             created_at: n["createdAt"].as_str().unwrap_or("").to_string(),
-            state: map_state(n["state"].as_str().unwrap_or(""), n["stateReason"].as_str()),
+            state: graphql_state(n, place),
             history,
         });
     }
     (issues, more)
+}
+
+/// End an open issue's history in its current state. GitHub's reopen event
+/// names no status, so the last reopen would otherwise leave the issue at
+/// `Open` whatever status it is in.
+fn carry_current(issue: &mut AssignedIssue) {
+    if !issue.state.kind.is_open() {
+        return;
+    }
+    let Some((_, _, to)) = issue.history.iter_mut().max_by(|a, b| a.0.cmp(&b.0)) else {
+        return;
+    };
+    if let Some(to) = to
+        && to.kind.is_open()
+    {
+        *to = issue.state.clone();
+    }
 }
 
 /// One page of a single issue's remaining `timelineItems`, continuing past a
@@ -702,12 +776,26 @@ fn parse_reference(s: &str, host: &str) -> Option<(String, u64)> {
     parse_issue_url(s, host).or_else(|| parse_ticket_key(s))
 }
 
+/// Say on stderr that the server's issues have no statuses, when the config
+/// names them as the source.
+fn report_unavailable(slug: &str, place: Option<&StatusPlace>) {
+    if let Some(StatusPlace::Issue { explicit: true }) = place {
+        eprintln!("{:#}", unavailable(slug));
+    }
+}
+
+/// Whether REST issues come from a server without issue statuses, which leaves
+/// the `status` key out.
+fn rest_lacks_status<'a>(mut issues: impl Iterator<Item = &'a serde_json::Value>) -> bool {
+    issues.any(|v| v.get("status").is_none())
+}
+
 // --- the adapter -------------------------------------------------------------
 
 pub struct GithubTracker {
     repo: Repo,
     api: Api,
-    /// Where a synced ticket's status is read; `None` reads no status.
+    /// Where an issue's status is read; `None` reads no status.
     place: Option<StatusPlace>,
 }
 
@@ -721,9 +809,29 @@ impl GithubTracker {
         }
     }
 
-    /// This tracker, reading synced tickets' statuses from `place`.
+    /// This tracker, reading issues' statuses from `place`.
     pub fn with_status_place(self, place: Option<StatusPlace>) -> GithubTracker {
         GithubTracker { place, ..self }
+    }
+
+    /// Send the query `build` makes for `place`. A server without issue
+    /// statuses rejects a query that asks for them; then `place` becomes `None`
+    /// and the query goes again without them, so a view still tells open issues
+    /// from closed ones.
+    fn ask(
+        &self,
+        place: &mut Option<&StatusPlace>,
+        build: impl Fn(Option<&StatusPlace>) -> String,
+        send: fn(&Api, &str) -> Result<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        match self.api.graphql_or_gh(&build(*place), send) {
+            Err(e) if place.is_some() && field_missing(&e) => {
+                report_unavailable(&self.repo.slug, *place);
+                *place = None;
+                self.api.graphql_or_gh(&build(None), send)
+            }
+            resp => resp,
+        }
     }
 }
 
@@ -795,11 +903,17 @@ impl Tracker for GithubTracker {
     /// `gh` when not; one REST read per issue where GitHub refuses GraphQL.
     /// An issue whose read fails has no entry.
     fn states(&self, ids: &[String]) -> HashMap<String, State> {
-        let Some((query, aliases)) = states_query(&self.repo.slug, ids) else {
+        let aliases = state_aliases(ids);
+        if aliases.is_empty() {
             return HashMap::new();
-        };
-        match self.api.graphql_or_gh(&query, Api::graphql_partial) {
-            Ok(resp) => parse_states(&resp, &aliases),
+        }
+        let mut place = self.place.as_ref();
+        match self.ask(
+            &mut place,
+            |place| states_query(&self.repo.slug, &aliases, place),
+            Api::graphql_partial,
+        ) {
+            Ok(resp) => parse_states(&resp, &aliases, place),
             Err(e) if graphql_refused(&e) => {
                 let numbered: Vec<(&String, u64)> = aliases
                     .values()
@@ -809,12 +923,21 @@ impl Tracker for GithubTracker {
                     self.api
                         .rest(Method::GET, &issue_path(&self.repo.slug, *n), None)
                 });
+                let read = found.iter().filter_map(|v| {
+                    v.as_ref()
+                        .ok()?
+                        .as_ref()
+                        .filter(|v| v.get("pull_request").is_none())
+                });
+                if rest_lacks_status(read) {
+                    report_unavailable(&self.repo.slug, self.place.as_ref());
+                }
                 numbered
                     .iter()
                     .zip(found)
                     .filter_map(|((id, _), v)| match v {
                         Ok(Some(v)) if v.get("pull_request").is_none() => {
-                            Some(((*id).clone(), rest_state(&v)))
+                            Some(((*id).clone(), rest_state(&v, self.place.as_ref())))
                         }
                         Ok(_) => None,
                         Err(e) => {
@@ -894,20 +1017,33 @@ impl Tracker for GithubTracker {
     /// list and one events read per issue.
     fn assigned_history(&self, on_page: &mut dyn FnMut(usize)) -> Result<Vec<AssignedIssue>> {
         let login = viewer_login(&self.api)?;
+        let mut place = self.place.as_ref();
         let mut out: Vec<AssignedIssue> = Vec::new();
         let mut after: Option<String> = None;
         loop {
-            let query = assigned_query(&self.repo.slug, &login, after.as_deref());
-            let resp = match self.api.graphql_or_gh(&query, Api::graphql) {
+            let resp = match self.ask(
+                &mut place,
+                |place| assigned_query(&self.repo.slug, &login, after.as_deref(), place),
+                Api::graphql,
+            ) {
                 Ok(resp) => resp,
                 Err(e) if out.is_empty() && graphql_refused(&e) => {
-                    return rest_assigned(&self.api, &self.repo.slug, &login, on_page);
+                    return rest_assigned(
+                        &self.api,
+                        &self.repo.slug,
+                        &login,
+                        self.place.as_ref(),
+                        on_page,
+                    );
                 }
                 Err(e) => return Err(e),
             };
-            let (mut issues, more) = parse_assigned(&resp);
+            let (mut issues, more) = parse_assigned(&resp, place);
             for (number, cursor) in more {
                 fill_remaining_timeline(&self.api, &self.repo.slug, &number, cursor, &mut issues)?;
+            }
+            for issue in &mut issues {
+                carry_current(issue);
             }
             out.append(&mut issues);
             on_page(out.len());
@@ -1008,6 +1144,92 @@ mod tests {
         }
     }
 
+    fn open_in_review() -> serde_json::Value {
+        serde_json::json!({
+            "state": "OPEN", "stateReason": null,
+            "status": { "name": "In review", "category": { "key": "started" } }
+        })
+    }
+
+    #[test]
+    fn an_open_issue_takes_its_own_status_only_from_the_issue_place() {
+        let node = open_in_review();
+        let issue = Some(&StatusPlace::Issue { explicit: false });
+        let own = graphql_state(&node, issue);
+        assert_eq!(
+            (own.name.as_str(), own.kind),
+            ("In review", StateKind::Started)
+        );
+
+        for place in [Some(&StatusPlace::NoProject), None] {
+            let s = graphql_state(&node, place);
+            assert_eq!((s.name.as_str(), s.kind), ("Open", StateKind::Started));
+        }
+
+        let no_status = serde_json::json!({ "state": "OPEN", "stateReason": null, "status": null });
+        let s = graphql_state(&no_status, issue);
+        assert_eq!((s.name.as_str(), s.kind), ("Open", StateKind::Started));
+
+        let closed = serde_json::json!({
+            "state": "CLOSED", "stateReason": "COMPLETED",
+            "status": { "name": "Done", "category": { "key": "completed" } }
+        });
+        let s = graphql_state(&closed, issue);
+        let expected = map_state("CLOSED", Some("COMPLETED"));
+        assert_eq!((s.name, s.kind), (expected.name, expected.kind));
+    }
+
+    #[test]
+    fn rest_and_graphql_give_one_issue_one_state() {
+        let issue = Some(&StatusPlace::Issue { explicit: true });
+        for category in ["backlog", "planned", "started", "added_later"] {
+            let rest = serde_json::json!({
+                "state": "open", "state_reason": null,
+                "status": { "name": "Parked", "category": category }
+            });
+            let gql = serde_json::json!({
+                "state": "OPEN", "stateReason": null,
+                "status": { "name": "Parked", "category": { "key": category } }
+            });
+            assert_eq!(rest_state(&rest, issue), graphql_state(&gql, issue));
+        }
+        let rest = serde_json::json!({ "state": "open", "state_reason": null, "status": null });
+        let gql = serde_json::json!({ "state": "OPEN", "stateReason": null, "status": null });
+        assert_eq!(rest_state(&rest, issue), graphql_state(&gql, issue));
+    }
+
+    #[test]
+    fn a_reopened_issue_ends_its_history_in_its_current_state() {
+        let mut issue = AssignedIssue {
+            identifier: "1".into(),
+            created_at: String::new(),
+            state: graphql_state(
+                &open_in_review(),
+                Some(&StatusPlace::Issue { explicit: false }),
+            ),
+            history: vec![
+                transition("2026-01-01T00:00:00Z", true, Some("COMPLETED")),
+                transition("2026-01-02T00:00:00Z", false, None),
+            ],
+        };
+        carry_current(&mut issue);
+        let last = issue.history[1].2.as_ref().unwrap();
+        assert_eq!(
+            (last.name.as_str(), last.kind),
+            ("In review", StateKind::Started)
+        );
+        assert_eq!(issue.history[0].2.as_ref().unwrap().name, "Done");
+
+        let mut closed = AssignedIssue {
+            identifier: "2".into(),
+            created_at: String::new(),
+            state: map_state("CLOSED", Some("COMPLETED")),
+            history: vec![transition("2026-01-02T00:00:00Z", false, None)],
+        };
+        carry_current(&mut closed);
+        assert_eq!(closed.history[0].2.as_ref().unwrap().name, "Open");
+    }
+
     #[test]
     fn every_state_and_reason_pair_maps() {
         // NOT_PLANNED and DUPLICATE are synthetic: neither probed repository
@@ -1079,22 +1301,24 @@ mod tests {
 
     #[test]
     fn states_query_aliases_each_number() {
-        let (q, a) = states_query("me/widget", &["6".into(), "12".into()]).unwrap();
+        let aliases = state_aliases(&["6".into(), "12".into()]);
+        let q = states_query("me/widget", &aliases, None);
         assert!(q.contains("issue(number: 6)"));
         assert!(q.contains("issue(number: 12)"));
-        assert_eq!(a.len(), 2);
+        assert_eq!(aliases.len(), 2);
     }
 
     #[test]
     fn states_query_drops_non_numeric_ids() {
-        let (q, a) = states_query("me/widget", &["not-a-number".into(), "6".into()]).unwrap();
+        let aliases = state_aliases(&["not-a-number".into(), "6".into()]);
+        let q = states_query("me/widget", &aliases, None);
         assert!(q.contains("issue(number: 6)"));
-        assert_eq!(a.len(), 1);
+        assert_eq!(aliases.len(), 1);
     }
 
     #[test]
-    fn no_numeric_ids_no_query() {
-        assert!(states_query("me/widget", &["nope".into()]).is_none());
+    fn no_numeric_ids_no_aliases() {
+        assert!(state_aliases(&["nope".into()]).is_empty());
     }
 
     #[test]
@@ -1105,10 +1329,10 @@ mod tests {
                 "i1": { "state": "CLOSED", "stateReason": "COMPLETED" }
             } }
         });
-        let mut aliases = HashMap::new();
+        let mut aliases = BTreeMap::new();
         aliases.insert("i0".to_string(), "6".to_string());
         aliases.insert("i1".to_string(), "12".to_string());
-        let states = parse_states(&resp, &aliases);
+        let states = parse_states(&resp, &aliases, None);
         assert_eq!(states["6"].kind, StateKind::Started);
         assert_eq!(states["12"].kind, StateKind::Completed);
     }
@@ -1200,7 +1424,7 @@ mod tests {
         // filterBy takes a concrete login and has no @me. In the probed
         // repository every assigned issue belongs to the contributor, so
         // filtering on the repository owner returned nothing at all.
-        let q = assigned_query("K-Nette/Widget", "contributor", None);
+        let q = assigned_query("K-Nette/Widget", "contributor", None, None);
         assert!(q.contains(r#"assignee: "contributor""#), "{q}");
         assert!(!q.contains(r#"assignee: "K-Nette""#), "{q}");
         // The timeline nests inside the same query, so it stays one paginated
@@ -1235,7 +1459,7 @@ mod tests {
         // parent, so walking the outer pages truncates each inner list silently
         // — and a chart missing transitions looks entirely normal.
         let resp = fixture("gh_assigned_history.json");
-        let (issues, more) = parse_assigned(&resp);
+        let (issues, more) = parse_assigned(&resp, None);
         assert_eq!(issues.len(), 2);
         assert_eq!(more, vec![("7".to_string(), "cursorX".to_string())]);
     }

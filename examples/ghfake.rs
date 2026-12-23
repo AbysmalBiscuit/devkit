@@ -24,6 +24,10 @@
 //! answers from `rest_issue_<n>_patch.json`, and the planning statuses from
 //! `rest_planning_statuses.json`, each a 404 when absent.
 //!
+//! A `no_issue_status` file there makes every query that asks for an issue's
+//! own status fail with that text on stderr, as `gh` does on a server whose
+//! issues have no such field.
+//!
 //! A `hang` file there makes every call, once logged, wait until the file is
 //! removed, as a tracker that stops answering would; it gives up after a
 //! minute so a test that forgets it leaves no process behind for long.
@@ -240,6 +244,12 @@ fn main() {
     if let Some((file, fallback)) = canned(&joined) {
         print!("{}", read_or(&dir, file, fallback));
         return;
+    }
+    if joined.contains("status { name category")
+        && let Ok(stderr) = std::fs::read_to_string(dir.join("no_issue_status"))
+    {
+        eprintln!("{stderr}");
+        std::process::exit(1);
     }
     if joined.starts_with("api graphql") {
         let kind = if joined.contains("query=mutation") {

@@ -80,7 +80,7 @@ With `push = ["status"]` under `[ticket.sync]`, `devkit todo start`, `done` and 
 
 ### Where a GitHub issue's status lives
 
-`[github] status_source = "issue"` uses the issue's own status. `"project"` uses the single-select field `[github] status_field` of `[github] project`. Unset, it is `project` when `[github] project` is set, and `issue` when not. Sync, events, todo pushes, and `devkit doctor` all use that one source. devkit never writes both and never falls back to the other. GitHub's own status sync can mirror them.
+`[github] status_source = "issue"` uses the issue's own status. `"project"` uses the single-select field `[github] status_field` of `[github] project`. Unset, it is `project` when `[github] project` is set, and `issue` when not. Sync, events, todo pushes, and `devkit doctor` all use that one source. devkit never writes both and never falls back to the other. GitHub's own status sync can mirror them. Under `issue`, `workspace status` and `ticket dashboard` show an open issue's own status name and band it by its category: `backlog` as backlog, `planned` as unstarted, and `started` as started. A category devkit does not know counts as unstarted. An open issue with no status, and every open issue under `project`, shows as `Open` and started.
 
 The `issue` source has these rules:
 

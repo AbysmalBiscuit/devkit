@@ -798,7 +798,7 @@
             }
           ],
           "default": null,
-          "description": "Where an issue's status is kept, for `[ticket.sync]`, `[ticket.events]`,\ntodo pushes and `devkit doctor`: `\"issue\"` is the issue's own status,\nand `\"project\"` is `status_field` on `project`. Unset, it is `\"project\"`\nwhen `project` is set and `\"issue\"` when not. devkit reads and writes\nthis one alone, and never falls back to the other. `project` still\nholds the other project fields under either."
+          "description": "Where an issue's status is kept, for `[ticket.sync]`, `[ticket.events]`,\ntodo pushes and `devkit doctor`: `\"issue\"` is the issue's own status,\nand `\"project\"` is `status_field` on `project`. Unset, it is `\"project\"`\nwhen `project` is set and `\"issue\"` when not. devkit reads and writes\nthis one alone, and never falls back to the other. `project` still\nholds the other project fields under either. With `\"issue\"`,\n`workspace status` and `ticket dashboard` show an open issue's own\nstatus too; with `\"project\"` they show it as `Open`."
         }
       },
       "type": "object"

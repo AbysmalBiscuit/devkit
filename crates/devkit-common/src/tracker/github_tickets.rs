@@ -26,8 +26,8 @@ pub struct BoardRef {
     pub field: String,
 }
 
-/// Where a sync reads an open issue's status, as `[github] status_source`
-/// picks.
+/// Where a sync or a view reads an open issue's status, as `[github]
+/// status_source` picks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatusPlace {
     /// The issue's item on `[github] project`.
