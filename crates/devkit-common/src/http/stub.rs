@@ -1,7 +1,9 @@
 //! A loopback HTTP/1.1 server answering from canned responses, for testing a
 //! backend over its real transport. Each request is answered by the first
 //! route whose method matches and whose path-and-query starts with the
-//! route's prefix; an unmatched request gets a 404. Every request is recorded.
+//! route's prefix; an unmatched request gets a 404. A `once` route answers only
+//! its first match, and a `hangs_up` route closes the connection unanswered.
+//! Every request is recorded.
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -18,6 +20,11 @@ pub struct Route {
     pub body: String,
     /// Extra response headers, such as `("X-Next-Page", "2")`.
     pub headers: Vec<(String, String)>,
+    /// Answers the first request it matches, then leaves later ones to the
+    /// routes after it.
+    pub once: bool,
+    /// Reads the request, then closes the connection without an answer.
+    pub hangs_up: bool,
 }
 
 impl Route {
@@ -28,11 +35,25 @@ impl Route {
             status,
             body: body.to_string(),
             headers: Vec::new(),
+            once: false,
+            hangs_up: false,
+        }
+    }
+
+    pub fn hang_up(method: &'static str, prefix: &str) -> Route {
+        Route {
+            hangs_up: true,
+            ..Route::new(method, prefix, 500, "")
         }
     }
 
     pub fn header(mut self, name: &str, value: &str) -> Route {
         self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    pub fn once(mut self) -> Route {
+        self.once = true;
         self
     }
 }
@@ -79,16 +100,25 @@ pub fn serve(routes: Vec<Route>) -> Stub {
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = log.clone();
     std::thread::spawn(move || {
+        let mut routes = routes;
         for mut tcp in listener.incoming().flatten() {
             let Some(req) = read_request(&mut tcp) else {
                 continue;
             };
-            let route = routes
+            let route = match routes
                 .iter()
-                .find(|r| r.method == req.method && req.path.starts_with(&r.prefix));
+                .position(|r| r.method == req.method && req.path.starts_with(&r.prefix))
+            {
+                Some(i) if routes[i].once => Some(routes.remove(i)),
+                Some(i) => Some(routes[i].clone()),
+                None => None,
+            };
             seen.lock().unwrap().push(req);
+            if route.as_ref().is_some_and(|r| r.hangs_up) {
+                continue;
+            }
             let (status, body, headers) = match route {
-                Some(r) => (r.status, r.body.clone(), r.headers.clone()),
+                Some(r) => (r.status, r.body, r.headers),
                 None => (404, "{\"message\":\"404 Not Found\"}".into(), Vec::new()),
             };
             let mut head = format!(

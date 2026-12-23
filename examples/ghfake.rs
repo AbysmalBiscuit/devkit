@@ -12,17 +12,21 @@
 //! A `refuse_graphql` file there makes every GraphQL-backed verb fail with
 //! HTTP 403, as the Claude Code cloud proxy does, while `gh api` REST calls
 //! still answer. A non-empty file is the stderr that failure prints. A
-//! `create_error.txt` there makes `gh pr create`, `gh issue create` and the
-//! REST create fail with its contents on stderr, and a `list_error.txt` makes
-//! `gh pr list` fail the same way.
+//! `create_error.txt` there makes `gh pr create` and the REST creates of a
+//! pull request and an issue fail with its contents on stderr, and a
+//! `list_error.txt` makes `gh pr list` fail the same way.
 //!
 //! A query answers from `graphql.json` and a mutation from
 //! `graphql_mutation.json`, unless a `graphql_<n>.json` or
 //! `graphql_mutation_<n>.json` answers the n-th call of its kind. The REST
 //! read of PR `<n>` answers from `rest_pull_<n>.json` the same way, unless a
 //! `rest_pull_<n>_<k>.json` answers its k-th read. A PATCH of issue `<n>`
-//! answers from `rest_issue_<n>_patch.json`, and the planning statuses from
-//! `rest_planning_statuses.json`, each a 404 when absent.
+//! answers from `rest_issue_<n>_patch.json` when that file exists. Otherwise a
+//! PATCH of its `status` is a 404, and any other PATCH answers with the
+//! issue's number and URL. The REST create of an issue answers from
+//! `rest_issue_create.json`, and the milestones from `rest_milestones.json`,
+//! each with a default. The planning statuses answer from
+//! `rest_planning_statuses.json`, a 404 when absent.
 //!
 //! A `no_issue_status` file there makes every query that asks for an issue's
 //! own status fail with that text on stderr, as `gh` does on a server whose
@@ -49,12 +53,6 @@ fn canned(args: &str) -> Option<(&'static str, &'static str)> {
     }
     if args.starts_with("pr list") {
         return Some(("pr_list.json", "[]"));
-    }
-    if args.starts_with("issue create") {
-        return Some(("issue_create.txt", "https://github.com/o/r/issues/42\n"));
-    }
-    if args.starts_with("issue edit") {
-        return Some(("issue_edit.txt", "https://github.com/o/r/issues/7\n"));
     }
     if args.starts_with("pr create") {
         return Some(("pr_create.txt", ""));
@@ -156,9 +154,39 @@ fn rest(dir: &Path, args: &[String]) {
         ),
         ("GET", ["repos", _, _, "issues"]) => print!("{}", read_or(dir, "rest_issues.json", "[]")),
         ("GET", ["repos", _, _, "issues", n]) => serve_or_404(dir, &format!("rest_issue_{n}.json")),
-        ("PATCH", ["repos", _, _, "issues", n]) => {
-            serve_or_404(dir, &format!("rest_issue_{n}_patch.json"))
+        ("POST", ["repos", _, _, "issues"]) => {
+            fail_create(dir);
+            print!(
+                "{}",
+                read_or(
+                    dir,
+                    "rest_issue_create.json",
+                    r#"{"number":42,"html_url":"https://github.com/o/r/issues/42"}"#
+                )
+            )
         }
+        ("PATCH", ["repos", _, _, "issues", n]) => {
+            let file = format!("rest_issue_{n}_patch.json");
+            if args.iter().any(|a| a.starts_with("status=")) {
+                serve_or_404(dir, &file)
+            } else {
+                let edited =
+                    format!(r#"{{"number":{n},"html_url":"https://github.com/o/r/issues/{n}"}}"#);
+                print!("{}", read_or(dir, &file, &edited))
+            }
+        }
+        ("POST" | "DELETE", ["repos", _, _, "issues", _, "labels" | "assignees", ..]) => {
+            print!("[]")
+        }
+        ("GET", ["repos", _, _, "labels", name]) => print!(r#"{{"name":"{name}"}}"#),
+        ("GET", ["repos", _, _, "milestones"]) => print!(
+            "{}",
+            read_or(
+                dir,
+                "rest_milestones.json",
+                r#"[{"number":1,"title":"v1.0"}]"#
+            )
+        ),
         ("GET", ["repos", _, _, "planning-statuses"]) => {
             serve_or_404(dir, "rest_planning_statuses.json")
         }
@@ -232,7 +260,7 @@ fn main() {
         }
         std::process::exit(1);
     }
-    if joined.starts_with("pr create") || joined.starts_with("issue create") {
+    if joined.starts_with("pr create") {
         fail_create(&dir);
     }
     if joined.starts_with("pr list")

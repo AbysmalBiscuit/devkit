@@ -1,23 +1,32 @@
 //! Writing and reading back an issue's declared ticket fields on GitHub: its
 //! labels, assignees, milestone, type, parent and blockers, and its item in
-//! `[github] project` with that item's fields.
+//! `[github] project` with that item's fields. The [`GithubFieldWriter`] also
+//! files issues and edits their title and body, through the REST API and
+//! GraphQL.
 //!
 //! Split like `github_status.rs`: query builders and response parsers, tested
 //! over recorded responses, and a networked [`GithubFieldWriter`] over them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use anyhow::{Context, Result, bail};
-use devkit_config::{FieldDecl, FieldType, Person, Place, ProjectRef};
-use serde_json::Value as Json;
+use anyhow::{Context, Result, anyhow, bail};
+use devkit_config::{FieldDecl, FieldType, Person, Place, ProjectRef, TrackerKind};
+use serde_json::{Map, Value as Json, json};
 
-use super::github_status::{
-    add_item_mutation, parse_added_item, scope_error, scope_remedy, set_field_mutation,
+use super::{
+    github::{issue_path, parse_issue_url, rest_pages},
+    github_status::{
+        add_item_mutation, parse_added_item, scope_error, scope_remedy, set_field_mutation,
+    },
+    github_tickets::ticket_key,
+    write::{
+        CreateError, Created, Edited, Fields, Held, NotTaken, Origin, Text, Ticket, TicketWriter,
+    },
 };
 use crate::{
-    fields::{Current, Resolved, Value},
-    forge::Repo,
-    github::{Api, TokenSource},
+    fields::{Current, Resolved, Value, stale_hint},
+    forge::{Repo, rest::encode},
+    github::{Api, Method, TokenSource, refused},
 };
 
 /// The id an issue's membership of `[github] project` reads as.
@@ -453,60 +462,61 @@ fn with_scope_remedy(e: anyhow::Error, source: TokenSource) -> anyhow::Error {
     e.context(scope_remedy(source))
 }
 
-/// The ticket fields of issues in `repo`, with project fields on `project`.
-pub struct GithubFieldWriter {
-    repo: Repo,
-    api: Api,
-    project: Option<ProjectRef>,
-    cwd: String,
-}
-
-/// The `gh issue create` flag writing `place`, for the places it writes
-/// itself.
-pub fn create_flag(place: &Place) -> Option<&'static str> {
-    match place {
-        Place::Labels => Some("--label"),
-        Place::Assignees => Some("--assignee"),
-        Place::Milestone => Some("--milestone"),
-        _ => None,
+/// The create's payload, with `milestone` the milestone's number.
+pub fn create_body(
+    title: &str,
+    body: &str,
+    labels: &[String],
+    assignees: &[String],
+    milestone: Option<u64>,
+) -> Json {
+    let mut out = json!({ "title": title, "body": body });
+    if !labels.is_empty() {
+        out["labels"] = json!(labels);
     }
-}
-
-/// The fields `gh issue create` writes itself.
-pub fn on_create(decls: &BTreeMap<String, FieldDecl>) -> BTreeSet<String> {
-    decls
-        .iter()
-        .filter(|(_, d)| d.r#where.as_ref().and_then(create_flag).is_some())
-        .map(|(n, _)| n.clone())
-        .collect()
-}
-
-/// The `gh issue create` flags for the fields it writes itself.
-pub fn create_flags(decls: &BTreeMap<String, FieldDecl>, resolved: &Resolved) -> Vec<String> {
-    let mut out = Vec::new();
-    for (name, values) in &resolved.fields {
-        let Some(place) = decls.get(name).and_then(|d| d.r#where.as_ref()) else {
-            continue;
-        };
-        let Some(flag) = create_flag(place) else {
-            continue;
-        };
-        for id in written_ids(place, values) {
-            out.extend([flag.to_string(), id]);
-        }
+    if !assignees.is_empty() {
+        out["assignees"] = json!(assignees);
+    }
+    if let Some(number) = milestone {
+        out["milestone"] = json!(number);
     }
     out
 }
 
+/// Whether GitHub's create takes what a field writes at `place`.
+fn create_takes(place: &Place) -> bool {
+    matches!(place, Place::Labels | Place::Assignees | Place::Milestone)
+}
+
+/// The ids `fields` writes at `place`.
+fn ids_at(fields: Fields<'_>, place: &Place) -> Vec<String> {
+    let decls = fields.decls;
+    fields
+        .resolved
+        .fields
+        .iter()
+        .filter(|(name, _)| decls.get(*name).and_then(|d| d.r#where.as_ref()) == Some(place))
+        .flat_map(|(_, values)| written_ids(place, values))
+        .collect()
+}
+
+fn number(id: &str) -> Result<u64> {
+    id.parse()
+        .with_context(|| format!("`{id}` is not a GitHub issue number"))
+}
+
+/// The ticket fields and text of issues in `repo`, with project fields on
+/// `project`.
+pub struct GithubFieldWriter {
+    repo: Repo,
+    api: Api,
+    project: Option<ProjectRef>,
+}
+
 impl GithubFieldWriter {
-    pub fn new(repo: Repo, project: Option<ProjectRef>, cwd: &str) -> Self {
+    pub fn new(repo: Repo, project: Option<ProjectRef>) -> Self {
         let api = Api::new(&repo.host);
-        GithubFieldWriter {
-            repo,
-            api,
-            project,
-            cwd: cwd.to_string(),
-        }
+        GithubFieldWriter { repo, api, project }
     }
 
     fn query(&self, query: &str) -> Result<Json> {
@@ -531,7 +541,7 @@ impl GithubFieldWriter {
 
     /// Read what issue `number`'s declared places hold, resolving the node
     /// ids of the issues `resolved` names as parent or blockers.
-    pub fn read(
+    fn read_fields(
         &self,
         number: u64,
         decls: &BTreeMap<String, FieldDecl>,
@@ -559,7 +569,7 @@ impl GithubFieldWriter {
     /// Write every field in `resolved` and every `--none` clear onto issue
     /// `number`, which held `before`, skipping the fields `skip` names.
     /// Returns each field that did not take, with why.
-    pub fn apply(
+    fn apply(
         &self,
         number: u64,
         decls: &BTreeMap<String, FieldDecl>,
@@ -606,11 +616,50 @@ impl GithubFieldWriter {
         Ok((project, added))
     }
 
-    fn gh_edit(&self, number: u64, args: &[&str]) -> Result<()> {
-        let n = number.to_string();
-        let mut v = vec!["issue", "edit", n.as_str()];
-        v.extend_from_slice(args);
-        crate::cmd::gh_capture(&v, &self.repo, &self.cwd).map(|_| ())
+    /// Send a write to issue `number`, at `tail` under its path.
+    fn send(&self, method: Method, number: u64, tail: &str, body: &Json) -> Result<Json> {
+        let slug = &self.repo.slug;
+        let path = format!("{}{tail}", issue_path(slug, number));
+        self.api
+            .rest(method, &path, Some(body))?
+            .with_context(|| format!("issue #{number} was not found in {slug}"))
+    }
+
+    /// Refuse a label the repository lacks: GitHub creates a label that a
+    /// write names and the repository does not have.
+    fn ensure_label(&self, name: &str) -> Result<()> {
+        let slug = &self.repo.slug;
+        let path = format!("/repos/{slug}/labels/{}", encode(name));
+        self.api
+            .rest(Method::GET, &path, None)?
+            .map(|_| ())
+            .with_context(|| format!("label `{name}` was not found in {slug}"))
+    }
+
+    /// The number of the open milestone titled `title`, which GitHub's writes
+    /// take in place of the title.
+    fn milestone_number(&self, title: &str) -> Result<u64> {
+        let slug = &self.repo.slug;
+        rest_pages(&self.api, &format!("/repos/{slug}/milestones?state=open"))?
+            .iter()
+            .find(|m| {
+                m["title"]
+                    .as_str()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(title))
+            })
+            .and_then(|m| m["number"].as_u64())
+            .with_context(|| format!("open milestone `{title}` was not found in {slug}"))
+    }
+
+    fn ticket(&self, number: u64, link: String, held: Option<IssueFields>) -> Ticket {
+        Ticket {
+            id: number.to_string(),
+            key: ticket_key(&self.repo.slug, number),
+            link,
+            title: None,
+            archived: false,
+            held: Held::Github(held.map(Box::new)),
+        }
     }
 
     fn node(&self, before: &IssueFields, issue: &str) -> Result<String> {
@@ -643,29 +692,35 @@ impl GithubFieldWriter {
             .filter(|h| !want.iter().any(|w| same_id(place, h, w)))
             .collect();
         match place {
-            Place::Labels | Place::Assignees => {
-                let (add, remove) = if *place == Place::Labels {
-                    ("--add-label", "--remove-label")
-                } else {
-                    ("--add-assignee", "--remove-assignee")
-                };
-                let mut args: Vec<&str> = Vec::new();
+            Place::Labels => {
                 for a in &added {
-                    args.extend([add, a.as_str()]);
+                    self.ensure_label(a)?;
+                }
+                if !added.is_empty() {
+                    self.send(Method::POST, number, "/labels", &json!({ "labels": added }))?;
                 }
                 for r in &removed {
-                    args.extend([remove, r.as_str()]);
-                }
-                if !args.is_empty() {
-                    self.gh_edit(number, &args)?;
+                    // A 404 is a label the issue lost since it was read.
+                    let issue = issue_path(&self.repo.slug, number);
+                    let path = format!("{issue}/labels/{}", encode(r));
+                    self.api.rest(Method::DELETE, &path, None)?;
                 }
             }
-            Place::Milestone => match want.first() {
-                Some(m) if have.first() != Some(m) => self.gh_edit(number, &["--milestone", m])?,
-                Some(_) => {}
-                None if !have.is_empty() => self.gh_edit(number, &["--remove-milestone"])?,
-                None => {}
-            },
+            Place::Assignees => {
+                for (method, logins) in [(Method::POST, &added), (Method::DELETE, &removed)] {
+                    if !logins.is_empty() {
+                        let body = json!({ "assignees": logins });
+                        self.send(method, number, "/assignees", &body)?;
+                    }
+                }
+            }
+            Place::Milestone => {
+                if have.first() != want.first() {
+                    let milestone = want.first().map(|m| self.milestone_number(m)).transpose()?;
+                    let body = json!({ "milestone": milestone });
+                    self.send(Method::PATCH, number, "", &body)?;
+                }
+            }
             Place::IssueType => {
                 if have.first() != want.first() {
                     self.mutate(&issue_type_mutation(
@@ -775,6 +830,192 @@ impl GithubFieldWriter {
         }
         out
     }
+
+    /// Write the fields other than those `skip` holds for onto issue
+    /// `number`, which held `before` (or is read first when `None`), then
+    /// read it back.
+    fn settle(
+        &self,
+        number: u64,
+        fields: Fields<'_>,
+        before: Option<IssueFields>,
+        skip: impl Fn(&str) -> bool,
+    ) -> Vec<NotTaken> {
+        let Fields { decls, resolved } = fields;
+        let named: Vec<&String> = resolved.fields.keys().chain(&resolved.nones).collect();
+        let skipped: BTreeSet<String> = named
+            .iter()
+            .filter(|n| skip(n))
+            .map(|n| n.to_string())
+            .collect();
+        let to_write: Vec<&String> = named
+            .iter()
+            .copied()
+            .filter(|n| !skipped.contains(*n))
+            .collect();
+        let mut out = Vec::new();
+        let mut failed = BTreeSet::new();
+        if !to_write.is_empty() {
+            let before = match before {
+                Some(before) => Ok(before),
+                None => self.read_fields(number, decls, Some(resolved)),
+            };
+            match before {
+                Ok(before) => {
+                    for (field, e) in self.apply(number, decls, resolved, &before, &skipped) {
+                        let hint = decls
+                            .get(&field)
+                            .and_then(|d| stale_hint(TrackerKind::Github, &field, d, &e));
+                        let error = match hint {
+                            Some(hint) => anyhow!("{e:#}; {hint}"),
+                            None => e,
+                        };
+                        failed.insert(field.clone());
+                        out.push(NotTaken::Failed { field, error });
+                    }
+                }
+                Err(e) => {
+                    for field in to_write {
+                        failed.insert(field.clone());
+                        out.push(NotTaken::Failed {
+                            field: field.clone(),
+                            error: anyhow!("not written, reading issue #{number} failed: {e:#}"),
+                        });
+                    }
+                }
+            }
+        }
+        if named.iter().all(|n| failed.contains(*n)) {
+            return out;
+        }
+        match self.read_fields(number, decls, None) {
+            Ok(after) => out.extend(
+                Self::verify(decls, resolved, &after)
+                    .into_iter()
+                    .filter(|(field, _)| !failed.contains(field))
+                    .map(|(field, reads)| NotTaken::Differs { field, reads }),
+            ),
+            Err(e) => out.push(NotTaken::Unread(e.context(format!(
+                "issue #{number} could not be read back to confirm its fields"
+            )))),
+        }
+        out
+    }
+}
+
+impl TicketWriter for GithubFieldWriter {
+    /// Makes no request without `fields`: an issue's text is replaced by its
+    /// number alone.
+    fn read(&self, id: &str, fields: Option<Fields<'_>>) -> Result<Ticket> {
+        let number = number(id)?;
+        let held = fields
+            .map(|f| self.read_fields(number, f.decls, Some(f.resolved)))
+            .transpose()?;
+        let link = format!(
+            "https://{}/{}/issues/{number}",
+            self.repo.host, self.repo.slug
+        );
+        Ok(self.ticket(number, link, held))
+    }
+
+    fn create(
+        &self,
+        title: &str,
+        body: &str,
+        fields: Fields<'_>,
+    ) -> std::result::Result<Created, CreateError> {
+        let slug = &self.repo.slug;
+        let labels = ids_at(fields, &Place::Labels);
+        let assignees = ids_at(fields, &Place::Assignees);
+        let milestone = labels
+            .iter()
+            .try_for_each(|l| self.ensure_label(l))
+            .and_then(|()| {
+                ids_at(fields, &Place::Milestone)
+                    .first()
+                    .map(|m| self.milestone_number(m))
+                    .transpose()
+            })
+            .map_err(CreateError::RepeatSafe)?;
+        let payload = create_body(title, body, &labels, &assignees, milestone);
+        let maybe_filed = |error| CreateError::MaybeFiled {
+            place: slug.clone(),
+            error,
+        };
+        let sent = self.api.rest(
+            Method::POST,
+            &format!("/repos/{slug}/issues"),
+            Some(&payload),
+        );
+        let issue = match sent {
+            Ok(Some(issue)) => issue,
+            Ok(None) => {
+                return Err(CreateError::RepeatSafe(anyhow!(
+                    "GitHub has no repository {slug} that takes issues from this account"
+                )));
+            }
+            Err(e) if refused(&e) => {
+                return Err(CreateError::RepeatSafe(
+                    e.context(format!("no issue was filed in {slug}")),
+                ));
+            }
+            Err(e) => return Err(maybe_filed(e)),
+        };
+        let url = issue["html_url"]
+            .as_str()
+            .context("GitHub's answer names no issue URL")
+            .map_err(maybe_filed)?;
+        match parse_issue_url(url, &self.repo.host) {
+            Some((repo, number)) if repo.eq_ignore_ascii_case(slug) => Ok(Created {
+                ticket: self.ticket(number, url.to_string(), None),
+                origin: Origin::This,
+            }),
+            _ => Err(CreateError::Elsewhere {
+                url: url.to_string(),
+                error: anyhow!("that is outside this project's issues repository, {slug}"),
+            }),
+        }
+    }
+
+    fn finish(&self, ticket: Ticket, fields: Fields<'_>) -> Vec<NotTaken> {
+        let number = match number(&ticket.id) {
+            Ok(number) => number,
+            Err(e) => return vec![NotTaken::Unread(e)],
+        };
+        self.settle(number, fields, None, |name| {
+            let place = fields.decls.get(name).and_then(|d| d.r#where.as_ref());
+            place.is_some_and(create_takes)
+        })
+    }
+
+    fn edit(&self, before: Ticket, text: Text<'_>, fields: Fields<'_>) -> Result<Edited> {
+        let mut ticket = before;
+        let number = number(&ticket.id)?;
+        let mut patch = Map::new();
+        for (key, value) in [("title", text.title), ("body", text.body)] {
+            if let Some(value) = value {
+                patch.insert(key.into(), json!(value));
+            }
+        }
+        if !patch.is_empty() {
+            let issue = self
+                .send(Method::PATCH, number, "", &Json::Object(patch))
+                .with_context(|| format!("editing issue #{number}"))?;
+            if let Some(url) = issue["html_url"].as_str() {
+                ticket.link = url.to_string();
+            }
+        }
+        let held = match &mut ticket.held {
+            Held::Github(held) => held.take().map(|h| *h),
+            Held::Linear { .. } => None,
+        };
+        let not_taken = self.settle(number, fields, held, |_| false);
+        Ok(Edited { ticket, not_taken })
+    }
+
+    fn repeats_safely(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -783,6 +1024,30 @@ mod tests {
 
     use super::*;
     use crate::tracker::fixture;
+
+    #[test]
+    fn create_body_sends_only_the_fields_given() {
+        let bare = create_body("t", "b", &[], &[], None);
+        assert_eq!(bare, json!({ "title": "t", "body": "b" }));
+
+        let full = create_body(
+            "t",
+            "b",
+            &["bug".to_string()],
+            &["lev".to_string()],
+            Some(7),
+        );
+        assert_eq!(
+            full,
+            json!({
+                "title": "t",
+                "body": "b",
+                "labels": ["bug"],
+                "assignees": ["lev"],
+                "milestone": 7,
+            })
+        );
+    }
 
     fn decls() -> BTreeMap<String, FieldDecl> {
         Config::parse(

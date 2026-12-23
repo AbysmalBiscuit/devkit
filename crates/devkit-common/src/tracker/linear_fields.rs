@@ -5,17 +5,22 @@
 //!
 //! Split like `linear_status.rs`: query and input builders and response
 //! parsers, tested over recorded responses, and a [`LinearFieldWriter`] over
-//! them whose transport a test can replace.
+//! them that implements the [`TicketWriter`] port.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result, bail, ensure};
-use devkit_config::{FieldDecl, FieldType, Person, Place};
+use devkit_config::{FieldDecl, FieldType, Person, Place, TrackerKind};
 use serde_json::{Map, Value as Json, json};
 use uuid::Uuid;
 
-use super::linear::{graphql_errors, parse_id};
-use crate::fields::{Current, Resolved, Value};
+use super::{
+    linear::{graphql_errors, parse_id},
+    write::{
+        CreateError, Created, Edited, Fields, Held, NotTaken, Origin, Text, Ticket, TicketWriter,
+    },
+};
+use crate::fields::{Current, Resolved, Value, stale_hint};
 
 /// The namespace [`create_id`] hashes in, so its ids collide with no other
 /// derived uuid.
@@ -32,6 +37,14 @@ pub fn create_id(team_id: &str, title: &str, body: &str) -> Uuid {
     let name = json!([team_id, title, body]).to_string();
     let hashed = Uuid::new_v5(&CREATE_NAMESPACE, name.as_bytes());
     uuid::Builder::from_random_bytes(hashed.into_bytes()).into_uuid()
+}
+
+/// The Linear API key, or an error saying how to supply one.
+pub fn api_key() -> Result<String> {
+    crate::secrets::resolve("LINEAR_API_KEY").context(
+        "no LINEAR_API_KEY in the environment or ~/.config/devkit/secrets.toml; run `devkit auth \
+         linear`",
+    )
 }
 
 /// What a Linear issue holds at each place devkit writes, from [`read_query`].
@@ -479,20 +492,9 @@ pub fn blocks_input(blocker: &str, issue: &str) -> Json {
 /// A ticket `issueCreate` filed, or that an earlier attempt with the same id
 /// already had.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Created {
-    pub issue: LinearIssue,
-    pub origin: Origin,
-}
-
-/// Which create filed a [`Created`] ticket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Origin {
-    /// This create, which Linear confirmed.
-    This,
-    /// An earlier create with the same id, so Linear refused this one.
-    Earlier,
-    /// This create or an earlier one: Linear did not answer this one.
-    Unanswered,
+struct Filed {
+    issue: LinearIssue,
+    origin: Origin,
 }
 
 /// Why a create did not file a ticket, as far as devkit can tell.
@@ -514,7 +516,7 @@ fn rerun_is_safe(id: Uuid) -> String {
 /// Posts a GraphQL request body to Linear, labelled for timing.
 pub type Transport = dyn Fn(Json, &str) -> Result<Json> + Send + Sync;
 
-/// The ticket fields of Linear issues.
+/// Files Linear tickets and edits their text and declared fields.
 pub struct LinearFieldWriter {
     post: Box<Transport>,
 }
@@ -556,7 +558,7 @@ impl LinearFieldWriter {
 
     /// The id of each issue `refs` names, refusing one Linear does not have.
     /// Makes no request when `refs` is empty.
-    pub fn refs(&self, refs: &BTreeSet<String>) -> Result<BTreeMap<String, IssueRef>> {
+    fn refs(&self, refs: &BTreeSet<String>) -> Result<BTreeMap<String, IssueRef>> {
         if refs.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -594,15 +596,15 @@ impl LinearFieldWriter {
 
     /// Read what issue `identifier` holds at every place devkit writes. The
     /// identifier may be one the issue had before a move to another team.
-    pub fn read(&self, identifier: &str) -> Result<LinearIssue> {
+    fn read_by_identifier(&self, identifier: &str) -> Result<LinearIssue> {
         self.lookup(Lookup::Identifier(identifier))
             .with_context(|| format!("reading Linear issue {identifier}"))?
             .with_context(|| format!("Linear has no issue {identifier}"))
     }
 
-    /// Read issue `id` like [`Self::read`], by the id that survives a move
-    /// to another team, which renames the identifier.
-    pub fn read_by_id(&self, id: &str) -> Result<LinearIssue> {
+    /// Read issue `id` like [`Self::read_by_identifier`], by the id that
+    /// survives a move to another team, which renames the identifier.
+    fn read_by_id(&self, id: &str) -> Result<LinearIssue> {
         let parsed: Uuid = id
             .parse()
             .with_context(|| format!("`{id}` is not a Linear issue id"))?;
@@ -614,7 +616,7 @@ impl LinearFieldWriter {
     /// the create is refused or goes unanswered, the id is looked up: a
     /// ticket that has it was filed by this or an earlier attempt and is
     /// returned, never filed twice.
-    pub fn create(&self, input: &Json) -> Result<Created> {
+    fn file(&self, input: &Json) -> Result<Filed> {
         let id: Uuid = input["id"]
             .as_str()
             .and_then(|s| s.parse().ok())
@@ -651,12 +653,12 @@ impl LinearFieldWriter {
             (Err(Unfiled::Refused(_)), Ok(Some(issue))) => (issue, Origin::Earlier),
             (Err(Unfiled::Unanswered(_)), Ok(Some(issue))) => (issue, Origin::Unanswered),
         };
-        Ok(Created { issue, origin })
+        Ok(Filed { issue, origin })
     }
 
     /// Write `input` onto the issue with id `uuid`. An empty input makes no
     /// request.
-    pub fn update(&self, uuid: &str, input: &Json) -> Result<()> {
+    fn update(&self, uuid: &str, input: &Json) -> Result<()> {
         if input.as_object().is_none_or(Map::is_empty) {
             return Ok(());
         }
@@ -669,7 +671,7 @@ impl LinearFieldWriter {
 
     /// Make the issues blocking `issue` exactly the identifiers `want`,
     /// whose ids `refs` holds.
-    pub fn set_blocked_by(
+    fn set_blocked_by(
         &self,
         issue: &LinearIssue,
         want: &[String],
@@ -704,7 +706,7 @@ impl LinearFieldWriter {
     /// written, with what it reads as. A list compares as a set, a `--none`
     /// field must read empty, and an issue named by an identifier from before
     /// a move compares as the identifier `refs` resolved it to.
-    pub fn verify(
+    fn verify(
         decls: &BTreeMap<String, FieldDecl>,
         resolved: &Resolved,
         refs: &BTreeMap<String, IssueRef>,
@@ -735,6 +737,167 @@ impl LinearFieldWriter {
             }
         }
         out
+    }
+
+    /// Set the blocked-by fields on the ticket that held `before`, then
+    /// compare every field with what the ticket holds. `before` is read again
+    /// first when `stale`, because writes followed its read.
+    fn settle(
+        &self,
+        before: LinearIssue,
+        fields: Fields<'_>,
+        refs: &BTreeMap<String, IssueRef>,
+        stale: bool,
+    ) -> (LinearIssue, Vec<NotTaken>) {
+        let Fields { decls, resolved } = fields;
+        let mut not_taken = Vec::new();
+        let mut failed: BTreeSet<String> = BTreeSet::new();
+        let mut related = false;
+        for (name, values) in resolved.written() {
+            if decls.get(name).and_then(|d| d.r#where.as_ref()) != Some(&Place::BlockedBy) {
+                continue;
+            }
+            related = true;
+            if let Err(error) = self.set_blocked_by(&before, &written_ids(values), refs) {
+                not_taken.push(NotTaken::Failed {
+                    field: name.clone(),
+                    error,
+                });
+                failed.insert(name.clone());
+            }
+        }
+        let after = if stale || related {
+            match self.read_by_id(&before.uuid) {
+                Ok(after) => after,
+                Err(e) => {
+                    not_taken.push(NotTaken::Unread(e.context(format!(
+                        "{} could not be read back to confirm its fields",
+                        before.identifier
+                    ))));
+                    return (before, not_taken);
+                }
+            }
+        } else {
+            before
+        };
+        for (field, reads) in Self::verify(decls, resolved, refs, &after) {
+            if !failed.contains(&field) {
+                not_taken.push(NotTaken::Differs { field, reads });
+            }
+        }
+        (after, not_taken)
+    }
+}
+
+impl TicketWriter for LinearFieldWriter {
+    /// Reads the whole issue whatever `fields` names: an edit needs its id.
+    fn read(&self, id: &str, _fields: Option<Fields<'_>>) -> Result<Ticket> {
+        Ok(ticket(self.read_by_identifier(id)?, BTreeMap::new()))
+    }
+
+    /// Every error is safe to repeat: the create's id is derived from the
+    /// team, the title and the body, so Linear files it once.
+    fn create(
+        &self,
+        title: &str,
+        body: &str,
+        fields: Fields<'_>,
+    ) -> std::result::Result<Created, CreateError> {
+        let Fields { decls, resolved } = fields;
+        let file = || -> Result<Created> {
+            let refs = self.refs(&issue_refs(decls, resolved))?;
+            let at_team = |name: &String| {
+                decls
+                    .get(name)
+                    .is_some_and(|d| d.r#where == Some(Place::Team))
+            };
+            let team = resolved
+                .fields
+                .iter()
+                .find(|(name, _)| at_team(name))
+                .and_then(|(_, values)| written_ids(values).into_iter().next())
+                .context("a Linear ticket needs a team, and none was given")?;
+            let id = create_id(&team, title, body);
+            let input = create_input(id, title, body, decls, resolved, &refs)?;
+            let filed = self.file(&input).map_err(|e| hinted(e, fields))?;
+            Ok(Created {
+                ticket: ticket(filed.issue, refs),
+                origin: filed.origin,
+            })
+        };
+        file().map_err(CreateError::RepeatSafe)
+    }
+
+    fn finish(&self, ticket: Ticket, fields: Fields<'_>) -> Vec<NotTaken> {
+        match unpack(ticket) {
+            Ok((issue, refs)) => self.settle(issue, fields, &refs, false).1,
+            Err(e) => vec![NotTaken::Unread(e)],
+        }
+    }
+
+    fn edit(&self, before: Ticket, text: Text<'_>, fields: Fields<'_>) -> Result<Edited> {
+        let Fields { decls, resolved } = fields;
+        let (before, _) = unpack(before)?;
+        let refs = self.refs(&issue_refs(decls, resolved))?;
+        let input = update_input(text.title, text.body, decls, resolved, &refs)?;
+        self.update(&before.uuid, &input)
+            .map_err(|e| hinted(e, fields))
+            .with_context(|| {
+                let id = &before.identifier;
+                format!("Linear refused or did not answer the edit of {id}")
+            })?;
+        let (after, not_taken) = self.settle(before, fields, &refs, true);
+        Ok(Edited {
+            ticket: ticket(after, refs),
+            not_taken,
+        })
+    }
+
+    fn repeats_safely(&self) -> bool {
+        true
+    }
+}
+
+fn ticket(issue: LinearIssue, refs: BTreeMap<String, IssueRef>) -> Ticket {
+    let id = issue.identifier.clone();
+    Ticket {
+        key: id.clone(),
+        link: if issue.url.is_empty() {
+            id.clone()
+        } else {
+            issue.url.clone()
+        },
+        id,
+        title: Some(issue.title.clone()),
+        archived: issue.archived,
+        held: Held::Linear {
+            issue: Box::new(issue),
+            refs,
+        },
+    }
+}
+
+/// The issue `ticket` holds, and the references its create resolved.
+fn unpack(ticket: Ticket) -> Result<(LinearIssue, BTreeMap<String, IssueRef>)> {
+    match ticket.held {
+        Held::Linear { issue, refs } => Ok((*issue, refs)),
+        Held::Github(_) => bail!("`{}` is not a Linear ticket", ticket.id),
+    }
+}
+
+/// A refused Linear write, with the stale-id hint of each enum field it
+/// named.
+fn hinted(e: anyhow::Error, fields: Fields<'_>) -> anyhow::Error {
+    let hints: Vec<String> = fields
+        .resolved
+        .fields
+        .keys()
+        .filter_map(|f| stale_hint(TrackerKind::Linear, f, fields.decls.get(f)?, &e))
+        .collect();
+    if hints.is_empty() {
+        e
+    } else {
+        e.context(hints.join("; "))
     }
 }
 
@@ -912,7 +1075,7 @@ linear = "user-ada"
             Ok(json!({ "data": { "issueCreate": { "success": true } } })),
             Ok(fixture("linear_fields_read.json")),
         ]);
-        let created = writer.create(&input).unwrap();
+        let created = writer.file(&input).unwrap();
         assert_eq!(created.origin, Origin::This);
         assert_eq!(created.issue.identifier, "ENG-42");
         let sent = sent.lock().unwrap();
@@ -972,7 +1135,7 @@ linear = "user-ada"
                 json!({ "data": { "issue": { "nodes": [] } } })
             })
         });
-        let created = writer.create(&input).unwrap();
+        let created = writer.file(&input).unwrap();
         assert_eq!(created.origin, Origin::Earlier);
         assert_eq!(created.issue.identifier, "ENG-42");
         assert_eq!(created.issue.uuid, id.to_string());
@@ -1000,11 +1163,11 @@ linear = "user-ada"
             Ok(json!({ "errors": [{ "message": "Entity not found: Team" }] })),
             Ok(json!({ "data": { "issue": { "nodes": [] } } })),
         ]);
-        let e = writer.create(&input).unwrap_err();
+        let e = writer.file(&input).unwrap_err();
         assert!(format!("{e:#}").contains("Entity not found: Team"), "{e:#}");
 
         let (writer, _) = scripted(vec![bail_err("timed out"), bail_err("timed out")]);
-        let e = format!("{:#}", writer.create(&input).unwrap_err());
+        let e = format!("{:#}", writer.file(&input).unwrap_err());
         assert!(
             e.contains("may have filed") && e.contains("rerun the same `ticket create`"),
             "{e}"

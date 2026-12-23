@@ -1,9 +1,13 @@
 //! `devkit ticket create` and `devkit ticket edit` render the issue templates
-//! and write the result through `gh issue create` and `gh issue edit` on
-//! GitHub. `issue_create_linear.rs` covers Linear.
+//! and write the result through GitHub's REST API: directly with a token, else
+//! through `gh api`. `issue_create_linear.rs` covers Linear.
 
 #[path = "common/ghfake.rs"]
 mod ghfake;
+
+/// How the fake `gh` logs the create of an issue, and an edit of issue 7.
+const CREATE: &str = "--method POST repos/o/r/issues -f";
+const EDIT: &str = "--method PATCH repos/o/r/issues/7 -";
 
 const TEMPLATES: &str = r#"
 [templates]
@@ -34,7 +38,7 @@ fn a_missing_required_arg_is_refused_before_gh_runs() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("acceptance"), "{}", stderr(&out));
     assert!(
-        !fake.calls().contains("issue create"),
+        !fake.calls().contains(CREATE),
         "gh must not run: {}",
         fake.calls()
     );
@@ -51,7 +55,8 @@ fn create_passes_the_rendered_text_to_gh() {
         "{stdout}"
     );
     let calls = fake.calls();
-    assert!(calls.contains("issue create --title T --body"), "{calls}");
+    assert!(calls.contains(CREATE), "{calls}");
+    assert!(calls.contains("-f title=T"), "{calls}");
     assert!(calls.contains("## Acceptance criteria"), "{calls}");
 }
 
@@ -77,10 +82,10 @@ fn edit_replaces_the_body_with_the_rendered_template() {
     assert!(out.status.success(), "{}", stderr(&out));
     let calls = fake.calls();
     assert!(
-        calls.contains("issue edit 7 --body B\nTitle: An issue\n\n## Acceptance criteria\nA"),
+        calls.contains("--method PATCH repos/o/r/issues/7 -f body=B\nTitle: An issue\n\n## Acceptance criteria\nA"),
         "{calls}"
     );
-    assert!(!calls.contains("--title"), "the title is kept: {calls}");
+    assert!(!calls.contains("-f title="), "the title is kept: {calls}");
 }
 
 #[test]
@@ -99,9 +104,10 @@ fn edit_with_a_title_replaces_it_with_the_rendered_title() {
     assert!(out.status.success(), "{}", stderr(&out));
     let calls = fake.calls();
     assert!(
-        calls.contains("issue edit 7 --title T --body B\nTitle: T\n"),
+        calls.contains("--method PATCH repos/o/r/issues/7 -f body=B\nTitle: T\n"),
         "{calls}"
     );
+    assert!(calls.contains("-f title=T"), "{calls}");
 }
 
 #[test]
@@ -110,8 +116,11 @@ fn a_title_only_edit_asks_only_for_what_the_title_reads() {
     let out = fake.issue(&["edit", "7", "--title", "T"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let calls = fake.calls();
-    assert!(calls.contains("issue edit 7 --title T"), "{calls}");
-    assert!(!calls.contains("--body"), "{calls}");
+    assert!(
+        calls.contains("--method PATCH repos/o/r/issues/7 -f title=T"),
+        "{calls}"
+    );
+    assert!(!calls.contains("-f body="), "{calls}");
 }
 
 #[test]
@@ -121,7 +130,7 @@ fn edit_refuses_a_missing_required_arg_before_gh_runs() {
     let out = fake.issue(&["edit", "7", "--body", "B"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("acceptance"), "{}", stderr(&out));
-    assert!(!fake.calls().contains("issue edit"), "{}", fake.calls());
+    assert!(!fake.calls().contains(EDIT), "{}", fake.calls());
 }
 
 /// The `ticket_title` of `references/templates.md`, which refuses an input
@@ -163,7 +172,7 @@ fn a_template_that_calls_fail_refuses_the_create_before_gh_runs() {
         assert!(stderr(&out).contains(message), "{}", stderr(&out));
     }
     assert!(
-        !fake.calls().contains("issue create"),
+        !fake.calls().contains(CREATE),
         "gh must not run: {}",
         fake.calls()
     );
@@ -271,7 +280,7 @@ fn none_on_an_undeclared_field_is_refused() {
     let out = fake.issue_as("agent", &["create", "--title", "T", "--none", "nope"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("--none nope"), "{}", stderr(&out));
-    assert!(!fake.calls().contains("issue create"), "{}", fake.calls());
+    assert!(!fake.calls().contains(CREATE), "{}", fake.calls());
 }
 
 const WRITES: &str = r#"
@@ -428,9 +437,9 @@ fn create_writes_every_field_and_reads_it_back() {
     );
     let calls = fake.calls();
     for flag in [
-        "--label bug --label enhancement",
-        "--assignee LevValle",
-        "--milestone v1.0",
+        "-f assignees[]=LevValle",
+        "-f labels[]=bug -f labels[]=enhancement",
+        "-F milestone=1",
     ] {
         assert!(calls.contains(flag), "{flag}: {calls}");
     }
@@ -459,7 +468,7 @@ fn a_missing_error_field_refuses_before_gh_runs() {
     assert!(!out.status.success());
     let err = stderr(&out);
     assert!(err.contains("priority") && err.contains("P0, P1"), "{err}");
-    assert!(!fake.calls().contains("issue create"), "{}", fake.calls());
+    assert!(!fake.calls().contains(CREATE), "{}", fake.calls());
 }
 
 #[test]
@@ -491,7 +500,7 @@ fn a_failed_project_add_prints_the_url_and_the_field() {
             && err.contains("ticket edit 42"),
         "{err}"
     );
-    assert_eq!(fake.calls().matches("issue create").count(), 1);
+    assert_eq!(fake.calls().matches(CREATE).count(), 1);
 }
 
 #[test]
@@ -590,7 +599,7 @@ fn field_only_edit_leaves_title_and_body() {
     let out = fake.issue_as("agent", &["edit", "7", "--arg", "priority=P1"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let calls = fake.calls();
-    assert!(!calls.contains("issue edit"), "{calls}");
+    assert!(!calls.contains(EDIT), "{calls}");
     assert!(
         calls.contains(
             "itemId: \"PVTI_1\", fieldId: \"PVTSSF_p\", value: {singleSelectOptionId: \"opt_p1\"}"
@@ -622,8 +631,14 @@ fn edit_lists_replace() {
     let out = fake.issue_as("agent", &["edit", "7", "--arg", "labels=a"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let calls = fake.calls();
-    assert!(calls.contains("issue edit 7 --remove-label b"), "{calls}");
-    assert!(!calls.contains("--add-label"), "{calls}");
+    assert!(
+        calls.contains("--method DELETE repos/o/r/issues/7/labels/b"),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("--method POST repos/o/r/issues/7/labels"),
+        "{calls}"
+    );
 }
 
 /// [`issue_read`] of issue `n`, blocked by `blockers`, that also resolves
@@ -761,9 +776,12 @@ fn edit_lists_compare_labels_case_insensitively() {
     let out = fake.issue_as("agent", &["edit", "7", "--arg", "labels=bug"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let calls = fake.calls();
-    assert!(calls.contains("issue edit 7 --remove-label old"), "{calls}");
     assert!(
-        !calls.contains("--add-label") && !calls.contains("--remove-label Bug"),
+        calls.contains("--method DELETE repos/o/r/issues/7/labels/old"),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("--method POST repos/o/r/issues/7/labels") && !calls.contains("labels/Bug"),
         "{calls}"
     );
 }
@@ -788,7 +806,8 @@ fn edit_none_clears_and_refuses_when_not_allowed() {
     let out = fake.issue_as("agent", &["edit", "7", "--none", "milestone"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(
-        fake.calls().contains("issue edit 7 --remove-milestone"),
+        fake.calls()
+            .contains("--method PATCH repos/o/r/issues/7 -F milestone=null"),
         "{}",
         fake.calls()
     );
@@ -804,7 +823,7 @@ fn edit_none_clears_and_refuses_when_not_allowed() {
     );
     let calls = fake.calls();
     assert!(
-        !calls.contains("issue edit") && !calls.contains("query=mutation"),
+        !calls.contains(EDIT) && !calls.contains("query=mutation"),
         "nothing written: {calls}"
     );
 }
@@ -845,7 +864,8 @@ when  = [{ if = { assignee = "lev" }, level = "warning" }]
     ]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(
-        fake.calls().contains("issue edit 7 --body B\nOwner: lev\n"),
+        fake.calls()
+            .contains("--method PATCH repos/o/r/issues/7 -f body=B\nOwner: lev\n"),
         "{}",
         fake.calls()
     );
@@ -864,7 +884,10 @@ fn a_text_only_edit_needs_no_field_read() {
     let out = fake.issue_as("agent", &["edit", "7", "--body", "B"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let calls = fake.calls();
-    assert!(calls.contains("issue edit 7 --body B"), "{calls}");
+    assert!(
+        calls.contains("--method PATCH repos/o/r/issues/7 -f body=B"),
+        "{calls}"
+    );
     assert!(!calls.contains("api graphql"), "{calls}");
 }
 
@@ -896,7 +919,7 @@ fn without_a_kind_only_the_detected_trackers_table_is_checked() {
         err.contains("[ticket.fields.github.priority]") && err.contains("`type` and `where`"),
         "{err}"
     );
-    assert!(!fake.calls().contains("issue create"), "{}", fake.calls());
+    assert!(!fake.calls().contains(CREATE), "{}", fake.calls());
 }
 
 const MEMBERSHIP: &str = r#"
@@ -932,7 +955,7 @@ fn none_project_drops_defaulted_project_fields_on_create() {
     let out = fake.issue_as("agent", &["create", "--title", "T", "--none", "project"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let calls = fake.calls();
-    assert!(calls.contains("issue create"), "{calls}");
+    assert!(calls.contains(CREATE), "{calls}");
     assert!(
         !calls.contains("addProjectV2ItemById") && !calls.contains("updateProjectV2ItemFieldValue"),
         "the issue stays out of the project: {calls}"
@@ -963,10 +986,333 @@ fn none_project_refuses_a_given_project_field_on_create_and_edit() {
         );
         let calls = fake.calls();
         assert!(
-            !calls.contains("issue create")
-                && !calls.contains("issue edit")
+            !calls.contains(CREATE)
+                && !calls.contains("--method PATCH")
                 && !calls.contains("query=mutation"),
             "{args:?}: nothing written: {calls}"
         );
+    }
+}
+
+#[cfg(unix)]
+const DIRECT: &str = r#"
+[tracker]
+kind = "github"
+
+[ticket.fields.github.labels]
+type  = "string"
+list  = true
+where = "labels"
+
+[ticket.fields.github.assignee]
+type  = "user"
+where = "assignees"
+
+[ticket.fields.github.milestone]
+type  = "string"
+where = "milestone"
+"#;
+
+#[cfg(unix)]
+const MILESTONES: &str = r#"[{"number":4,"title":"v1.0"},{"number":5,"title":"v2.0"}]"#;
+
+/// `devkit issue ARGS` with a token, GitHub answering from `api`, and a
+/// `PATH` that holds `git` alone.
+#[cfg(unix)]
+fn direct(
+    fake: &ghfake::Fake,
+    api: &devkit_common::http::stub::Stub,
+    args: &[&str],
+) -> std::process::Output {
+    let only_git = tempfile::tempdir().unwrap();
+    let git = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let git = String::from_utf8(git.stdout).unwrap();
+    std::os::unix::fs::symlink(git.trim(), only_git.path().join("git")).unwrap();
+    let out = fake.issue_with_env(args, &[
+        ("GH_TOKEN", "t0k"),
+        ("DEVKIT_TEST_GITHUB_API", &api.url()),
+        ("PATH", &only_git.path().to_string_lossy()),
+    ]);
+    assert_eq!(fake.calls(), "", "gh ran though it is not on PATH");
+    out
+}
+
+/// Each write `api` received, as its method, its path and its JSON body.
+#[cfg(unix)]
+fn writes(api: &devkit_common::http::stub::Stub) -> Vec<(String, String, serde_json::Value)> {
+    api.requests()
+        .into_iter()
+        .filter(|r| r.method != "GET" && r.path != "/graphql")
+        .map(|r| {
+            let body = serde_json::from_str(&r.body).unwrap_or_default();
+            (r.method, r.path, body)
+        })
+        .collect()
+}
+
+/// A read of issue `n` with these labels, assignee logins and milestone.
+#[cfg(unix)]
+fn holding(n: u64, labels: &[&str], assignees: &[&str], milestone: Option<&str>) -> String {
+    let nodes = |key: &str, names: &[&str]| {
+        let nodes: Vec<_> = names
+            .iter()
+            .map(|v| serde_json::json!({ key: v }))
+            .collect();
+        serde_json::json!({ "nodes": nodes })
+    };
+    issue_read(
+        n,
+        serde_json::json!({
+            "labels": nodes("name", labels),
+            "assignees": nodes("login", assignees),
+            "milestone": milestone.map(|t| serde_json::json!({ "title": t })),
+        }),
+        serde_json::json!([]),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_token_without_gh_files_an_issue_with_its_fields() {
+    use devkit_common::http::stub::{self, Route};
+
+    let fake = ghfake::Fake::without_pr(DIRECT);
+    let api = stub::serve(vec![
+        Route::new("GET", "/repos/o/r/labels/", 200, r#"{"name":"x"}"#),
+        Route::new("GET", "/repos/o/r/milestones", 200, MILESTONES),
+        Route::new(
+            "POST",
+            "/repos/o/r/issues",
+            201,
+            r#"{"number":42,"html_url":"https://github.com/o/r/issues/42"}"#,
+        ),
+        Route::new(
+            "POST",
+            "/graphql",
+            200,
+            &holding(
+                42,
+                &["bug", "good first issue"],
+                &["LevValle"],
+                Some("v1.0"),
+            ),
+        ),
+    ]);
+    let out = direct(&fake, &api, &[
+        "create",
+        "--title",
+        "T",
+        "--body",
+        "B",
+        "--arg",
+        "labels=bug,good first issue",
+        "--arg",
+        "assignee=lev",
+        "--arg",
+        "milestone=v1.0",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}\n{:#?}",
+        stderr(&out),
+        api.requests()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "https://github.com/o/r/issues/42\tT\n"
+    );
+    let writes = writes(&api);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    let (method, path, body) = &writes[0];
+    assert_eq!(
+        (method.as_str(), path.as_str()),
+        ("POST", "/repos/o/r/issues")
+    );
+    assert_eq!(body["title"], "T");
+    assert!(body["body"].as_str().unwrap().starts_with('B'), "{body}");
+    assert_eq!(
+        body["labels"],
+        serde_json::json!(["bug", "good first issue"])
+    );
+    assert_eq!(body["assignees"], serde_json::json!(["LevValle"]));
+    assert_eq!(body["milestone"], 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_token_without_gh_edits_the_text_and_the_fields() {
+    use devkit_common::http::stub::{self, Route};
+
+    let fake = ghfake::Fake::without_pr(DIRECT);
+    let api = stub::serve(vec![
+        Route::new(
+            "POST",
+            "/graphql",
+            200,
+            &holding(7, &["old", "kept"], &["sweeper[bot]"], Some("v1.0")),
+        )
+        .once(),
+        Route::new(
+            "POST",
+            "/graphql",
+            200,
+            &holding(7, &["kept", "new"], &["LevValle"], Some("v2.0")),
+        ),
+        Route::new("GET", "/repos/o/r/labels/", 200, r#"{"name":"x"}"#),
+        Route::new("GET", "/repos/o/r/milestones", 200, MILESTONES),
+        Route::new(
+            "PATCH",
+            "/repos/o/r/issues/7",
+            200,
+            r#"{"number":7,"html_url":"https://github.com/o/r/issues/7"}"#,
+        ),
+        Route::new("POST", "/repos/o/r/issues/7/", 200, "[]"),
+        Route::new("DELETE", "/repos/o/r/issues/7/", 200, "[]"),
+    ]);
+    let out = direct(&fake, &api, &[
+        "edit",
+        "7",
+        "--title",
+        "T",
+        "--body",
+        "B",
+        "--arg",
+        "labels=kept,new",
+        "--arg",
+        "assignee=lev",
+        "--arg",
+        "milestone=v2.0",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}\n{:#?}",
+        stderr(&out),
+        api.requests()
+    );
+    let writes = writes(&api);
+    let sent = |method: &str, path: &str| -> Vec<&serde_json::Value> {
+        writes
+            .iter()
+            .filter(|(m, p, _)| m == method && p == path)
+            .map(|(.., body)| body)
+            .collect()
+    };
+    let patches = sent("PATCH", "/repos/o/r/issues/7");
+    let text = patches
+        .iter()
+        .find(|b| b["title"] == "T")
+        .expect("a text edit");
+    assert!(text["body"].as_str().unwrap().starts_with('B'), "{text}");
+    assert!(patches.iter().any(|b| b["milestone"] == 5), "{writes:#?}");
+    assert_eq!(sent("POST", "/repos/o/r/issues/7/labels"), [
+        &serde_json::json!({ "labels": ["new"] })
+    ]);
+    assert_eq!(sent("DELETE", "/repos/o/r/issues/7/labels/old").len(), 1);
+    assert_eq!(sent("POST", "/repos/o/r/issues/7/assignees"), [
+        &serde_json::json!({ "assignees": ["LevValle"] })
+    ]);
+    assert_eq!(sent("DELETE", "/repos/o/r/issues/7/assignees"), [
+        &serde_json::json!({ "assignees": ["sweeper[bot]"] })
+    ]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_token_without_gh_clears_the_milestone() {
+    use devkit_common::http::stub::{self, Route};
+
+    let fake = ghfake::Fake::without_pr(DIRECT);
+    let api = stub::serve(vec![
+        Route::new("POST", "/graphql", 200, &holding(7, &[], &[], Some("v1.0"))).once(),
+        Route::new("POST", "/graphql", 200, &holding(7, &[], &[], None)),
+        Route::new("PATCH", "/repos/o/r/issues/7", 200, "{}"),
+    ]);
+    let out = direct(&fake, &api, &["edit", "7", "--none", "milestone"]);
+    assert!(
+        out.status.success(),
+        "{}\n{:#?}",
+        stderr(&out),
+        api.requests()
+    );
+    assert_eq!(writes(&api), [(
+        "PATCH".to_string(),
+        "/repos/o/r/issues/7".to_string(),
+        serde_json::json!({ "milestone": null })
+    )]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_create_whose_response_is_lost_is_sent_once_and_names_the_title_to_search_for() {
+    use devkit_common::http::stub::{self, Route};
+
+    let fake = ghfake::Fake::without_pr(DIRECT);
+    let api = stub::serve(vec![Route::hang_up("POST", "/repos/o/r/issues")]);
+    let out = direct(&fake, &api, &["create", "--title", "Fix it"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("may have been created") && err.contains("search o/r for the title `Fix it`"),
+        "{err}"
+    );
+    assert_eq!(writes(&api).len(), 1, "{:#?}", api.requests());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_create_github_refuses_shows_its_reason_and_asks_for_no_search() {
+    use devkit_common::http::stub::{self, Route};
+
+    let fake = ghfake::Fake::without_pr(DIRECT);
+    let api = stub::serve(vec![Route::new(
+        "POST",
+        "/repos/o/r/issues",
+        422,
+        r#"{"message":"Validation Failed","errors":[{"resource":"Issue","field":"assignees","code":"invalid"}]}"#,
+    )]);
+    let out = direct(&fake, &api, &[
+        "create",
+        "--title",
+        "T",
+        "--arg",
+        "assignee=lev",
+    ]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("Validation Failed") && err.contains("assignees invalid"),
+        "{err}"
+    );
+    assert!(!err.contains("may have been created"), "{err}");
+}
+
+/// GitHub's REST API creates a label a write names and the repository lacks,
+/// so a misspelled one is refused before the write.
+#[cfg(unix)]
+#[test]
+fn a_label_or_milestone_the_repository_lacks_is_refused_before_the_create() {
+    use devkit_common::http::stub::{self, Route};
+
+    let fake = ghfake::Fake::without_pr(DIRECT);
+    for (field, name) in [("labels", "bgu"), ("milestone", "v9")] {
+        let api = stub::serve(vec![Route::new(
+            "GET",
+            "/repos/o/r/milestones",
+            200,
+            MILESTONES,
+        )]);
+        let given = format!("{field}={name}");
+        let out = direct(&fake, &api, &["create", "--title", "T", "--arg", &given]);
+        assert!(!out.status.success(), "{field}");
+        let err = stderr(&out);
+        assert!(
+            err.contains(&format!("`{name}` was not found in o/r"))
+                && !err.contains("may have been created"),
+            "{err}"
+        );
+        assert!(writes(&api).is_empty(), "{:#?}", api.requests());
     }
 }

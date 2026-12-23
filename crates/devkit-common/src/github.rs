@@ -250,11 +250,18 @@ impl Api {
         if let Some(body) = body {
             req = req.json(body);
         }
-        match http::send(req) {
-            Ok(r) => Ok(Some(json_or_null(&r.text()?)?)),
-            Err(e) if http::status(&e) == Some(StatusCode::NOT_FOUND) => Ok(None),
-            Err(e) => Err(e),
+        let resp = req.send().map_err(http::explain)?;
+        let Some(e) = resp.error_for_status_ref().err() else {
+            return Ok(Some(json_or_null(&resp.text()?)?));
+        };
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
         }
+        let e = http::explain(e);
+        Err(match resp.text().ok().and_then(|body| refusal(&body)) {
+            Some(said) => e.context(said),
+            None => e,
+        })
     }
 
     /// A REST call to `path` (rooted, such as `/repos/o/r/pulls`), with `body`
@@ -321,6 +328,17 @@ impl Api {
     pub fn rest_get(&self, path: &str) -> Result<Value> {
         self.rest_direct(Method::GET, path, None)?
             .context("GitHub returned 404")
+    }
+}
+
+/// Whether `e`, from a REST write, proves that the write did not land: GitHub
+/// answered with a client error, or no program ran to send it. Any other
+/// failure may have come after GitHub took the write.
+pub fn refused(e: &anyhow::Error) -> bool {
+    let status = http::status(e).or_else(|| crate::cmd::failed_stderr(e).and_then(gh_status));
+    match status {
+        Some(status) => status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT,
+        None => program_missing(e),
     }
 }
 
@@ -449,16 +467,46 @@ fn json_or_null(text: &str) -> Result<Value> {
     serde_json::from_str(text).context("parsing a GitHub response")
 }
 
+/// The status `gh api` names in its stderr, as in `gh: Not Found (HTTP 404)`.
+fn gh_status(stderr: &str) -> Option<StatusCode> {
+    let (_, rest) = stderr.rsplit_once("(HTTP ")?;
+    rest.split_once(')')?.0.parse().ok()
+}
+
+/// GitHub's own words in an error response: its message, and each problem it
+/// lists.
+fn refusal(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let mut said = format!("GitHub answered `{}`", v["message"].as_str()?);
+    let problems: Vec<String> = v["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| match (e["message"].as_str(), e["field"].as_str()) {
+            (Some(message), _) => Some(message.to_string()),
+            (None, Some(field)) => Some(format!(
+                "{field} {}",
+                e["code"].as_str().unwrap_or("refused")
+            )),
+            (None, None) => e.as_str().map(String::from),
+        })
+        .collect();
+    if !problems.is_empty() {
+        said.push_str(&format!(": {}", problems.join("; ")));
+    }
+    Some(said)
+}
+
 /// A JSON object payload as `gh api` field flags: `-f` sends a string as
-/// given, `-F` a boolean or number as typed, and `key[]` one array element.
-/// A value those flags cannot carry (a null, an object, a non-string array
-/// item) is an error rather than a field silently left out.
+/// given, `-F` a boolean, a number or a null as typed (`gh api` reads the
+/// literal `null` as JSON null), and `key[]` one array element. An object or a
+/// non-string array item is an error rather than a field silently left out.
 fn gh_fields(body: Option<&Value>) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for (key, value) in body.and_then(Value::as_object).into_iter().flatten() {
         match value {
             Value::String(s) => out.extend(["-f".to_string(), format!("{key}={s}")]),
-            Value::Bool(_) | Value::Number(_) => {
+            Value::Bool(_) | Value::Number(_) | Value::Null => {
                 out.extend(["-F".to_string(), format!("{key}={value}")])
             }
             Value::Array(items) => {
@@ -469,7 +517,7 @@ fn gh_fields(body: Option<&Value>) -> Result<Vec<String>> {
                     out.extend(["-f".to_string(), format!("{key}[]={item}")]);
                 }
             }
-            Value::Null | Value::Object(_) => {
+            Value::Object(_) => {
                 anyhow::bail!("`gh api` cannot send {key} = {value}")
             }
         }
@@ -552,12 +600,16 @@ mod tests {
     #[test]
     fn gh_fields_type_each_value_the_way_gh_api_reads_it() {
         let body = json!({
-            "title": "fix: a=b", "draft": false, "reviewers": ["al", "bo"]
+            "title": "fix: a=b",
+            "draft": false,
+            "milestone": null,
+            "reviewers": ["al", "bo"]
         });
         let got = gh_fields(Some(&body)).unwrap().join(" ");
         for want in [
             "-f title=fix: a=b",
             "-F draft=false",
+            "-F milestone=null",
             "-f reviewers[]=al -f reviewers[]=bo",
         ] {
             assert!(got.contains(want), "{want} missing: {got}");
@@ -567,12 +619,39 @@ mod tests {
     #[test]
     fn gh_fields_refuse_a_value_gh_api_cannot_carry() {
         for body in [
-            json!({ "gone": null }),
             json!({ "nested": { "a": 1 } }),
             json!({ "reviewers": ["al", 7] }),
         ] {
             assert!(gh_fields(Some(&body)).is_err(), "{body}");
         }
+    }
+
+    #[test]
+    fn refusal_names_github_message_and_each_problem() {
+        let body =
+            r#"{"message":"Validation Failed","errors":[{"field":"assignees","code":"invalid"}]}"#;
+        assert_eq!(
+            refusal(body).as_deref(),
+            Some("GitHub answered `Validation Failed`: assignees invalid")
+        );
+        assert_eq!(refusal("<html>bad gateway</html>"), None);
+    }
+
+    #[test]
+    fn gh_status_reads_the_http_code_gh_prints() {
+        assert_eq!(
+            gh_status("gh: Validation Failed (HTTP 422)"),
+            Some(StatusCode::UNPROCESSABLE_ENTITY)
+        );
+        assert_eq!(gh_status("net/http: timeout"), None);
+    }
+
+    #[test]
+    fn refused_only_for_a_write_that_did_not_land() {
+        assert!(!refused(&anyhow::anyhow!("net/http: timeout")));
+        assert!(refused(&anyhow::Error::from(std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        ))));
     }
 
     /// GitHub Enterprise Server serves both APIs from its own host, and its
