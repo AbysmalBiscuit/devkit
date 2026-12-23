@@ -22,8 +22,6 @@ use devkit_config::{
 use serde::Serialize;
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
-use super::field_write;
-
 pub(crate) struct DiscoverArgs {
     pub yes: bool,
     pub teams: Vec<String>,
@@ -98,9 +96,11 @@ pub(crate) fn run(args: DiscoverArgs) -> Result<()> {
             cfg.github.status_field(),
             &cfg.people,
         )?,
-        TrackerKind::Linear => {
-            linear_discover::fetch(&field_write::linear_key()?, &args.teams, &cfg.people)?
-        }
+        TrackerKind::Linear => linear_discover::fetch(
+            &devkit_common::tracker::linear_fields::api_key()?,
+            &args.teams,
+            &cfg.people,
+        )?,
         TrackerKind::None => bail!(
             "`ticket fields discover` reads a GitHub or Linear tracker, and this project has \
              none. Set `[tracker] kind` in devkit.toml."

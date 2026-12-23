@@ -739,7 +739,7 @@ pub fn parse_timeline_origin(resp: &serde_json::Value) -> Option<String> {
 
 /// The `owner/repo` and issue number in a `.../issues/<n>` URL on `host`, or
 /// `None` when the string is not that shape.
-fn parse_issue_url(s: &str, host: &str) -> Option<(String, u64)> {
+pub(super) fn parse_issue_url(s: &str, host: &str) -> Option<(String, u64)> {
     let s = s.trim();
     let rest = s
         .strip_prefix("https://")

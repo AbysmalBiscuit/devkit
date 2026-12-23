@@ -22,6 +22,9 @@ const DONE_EVENT: &str = "\n[ticket.events.todo_done]\nto = \"Done\"\n";
 
 const AGENT: [(&str, &str); 1] = [("DEVKIT_CALLER", "agent")];
 
+/// How the fake `gh` logs the create of an issue.
+const CREATE: &str = "--method POST repos/o/r/issues -f";
+
 /// Issue 65 at `Todo` and issue 66, synced, in a repository pushing
 /// statuses with `events`, with project 3 when `project`, whose writes `gh`
 /// accepts. Without a project every open issue has the status `""`.
@@ -1339,9 +1342,12 @@ fn a_failed_link_read_names_the_tracker_error() {
 }
 
 /// `s`'s tracker answering with 65, 66 and 67 unlinked and issue 68, the
-/// one `gh issue create` files, at `option`.
+/// one a create files, at `option`.
 fn files_68(s: &Synced, option: &str) {
-    s.serve("issue_create.txt", "https://github.com/o/r/issues/68\n");
+    s.serve(
+        "rest_issue_create.json",
+        r#"{"number":68,"html_url":"https://github.com/o/r/issues/68"}"#,
+    );
     s.serve(
         "graphql.json",
         &graphql(
@@ -1397,7 +1403,7 @@ fn promote_creates_the_ticket_and_rewires_edges() {
         stdout(&out)
     );
     assert!(
-        s.calls().contains("issue create --title write the parser"),
+        s.calls().contains(CREATE) && s.calls().contains("-f title=write the parser"),
         "{}",
         s.calls()
     );
@@ -1460,7 +1466,7 @@ fn promote_ticket_links_an_existing_ticket_without_creating() {
     let after = add(&s, &["ship it", "--blocked-by", &step]);
     let out = s.devkit(&["todo", "promote", &step, "--ticket", "#67"], &AGENT);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(!s.calls().contains("issue create"), "{}", s.calls());
+    assert!(!s.calls().contains(CREATE), "{}", s.calls());
     let old = s.proj.todo(&step);
     assert_eq!(old.status.kind(), StatusKind::Cancelled);
     assert_eq!(old.description, "o/r#67");
@@ -1477,7 +1483,7 @@ fn promote_of_a_ticket_todo_is_refused() {
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     let err = stderr(&out);
     assert!(err.contains("o/r#65") && err.contains("already"), "{err}");
-    assert!(!s.calls().contains("issue create"), "{}", s.calls());
+    assert!(!s.calls().contains(CREATE), "{}", s.calls());
     assert_eq!(s.todo_for("o/r#65"), before);
 }
 
@@ -1505,8 +1511,8 @@ fn promote_filed_under_another_repository_names_the_issue_and_the_recovery() {
     let step = add(&s, &["write the parser"]);
     files_68(&s, "Todo");
     s.serve(
-        "issue_create.txt",
-        "https://github.com/o/renamed/issues/68\n",
+        "rest_issue_create.json",
+        r#"{"number":68,"html_url":"https://github.com/o/renamed/issues/68"}"#,
     );
     let out = s.devkit(&["todo", "promote", &step], &AGENT);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
@@ -1539,7 +1545,7 @@ fn promote_of_a_closed_todo_is_refused() {
             err.contains("not promoted") && err.contains("closed"),
             "{verb}: {err}"
         );
-        assert!(!s.calls().contains("issue create"), "{verb}: {}", s.calls());
+        assert!(!s.calls().contains(CREATE), "{verb}: {}", s.calls());
         assert_eq!(s.proj.todo(&step), before, "{verb}");
     }
 }
@@ -1571,7 +1577,7 @@ fn promote_without_a_required_parent_names_the_likely_parents() {
         err.contains("--arg parent=o/r#67") && err.contains("--arg parent=o/r#65"),
         "{err}"
     );
-    assert!(!s.calls().contains("issue create"), "{}", s.calls());
+    assert!(!s.calls().contains(CREATE), "{}", s.calls());
     assert_eq!(s.proj.todo(&step).status, Status::Pending);
 }
 
@@ -1629,12 +1635,7 @@ fn a_promote_whose_sync_fails_finishes_with_ticket() {
     files_68(&s, "Todo");
     let out = s.devkit(&["todo", "promote", &step, "--ticket", "o/r#68"], &AGENT);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(
-        s.calls().matches("issue create").count(),
-        1,
-        "{}",
-        s.calls()
-    );
+    assert_eq!(s.calls().matches(CREATE).count(), 1, "{}", s.calls());
     assert_eq!(s.proj.todo(&after).blocked_by, [id_of(&s, 68)]);
     assert_eq!(s.proj.todo(&step).status.kind(), StatusKind::Cancelled);
 }

@@ -1,22 +1,20 @@
-//! `ticket create`: render the issue templates, file the result as a GitHub
-//! issue or a Linear ticket with every declared field it was given, and read
-//! the fields back.
+//! `ticket create`: render the issue templates, file the result as a ticket
+//! with every declared field it was given, and read the fields back.
 
 use std::{collections::BTreeMap, path::Path};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use devkit_common::{
     caller::Caller,
     fields::{self, Naming, Report, Resolved, Surface},
     tracker::{
         Selected,
-        github_fields::{self, GithubFieldWriter},
-        linear_fields::{self, LinearFieldWriter, Origin},
+        write::{self, CreateError, Fields, Origin, TicketWriter},
     },
 };
 use devkit_config::{Config, FieldDecl, Place, TrackerKind};
 
-use super::{TicketTracker, field_write, render};
+use super::{field_write, render};
 use crate::template::{FieldArgs, VarArgs};
 
 pub(crate) struct CreateArgs {
@@ -31,8 +29,8 @@ pub(crate) struct CreateArgs {
     /// Values a missing parent field likely takes, each with why: named
     /// when the field's level refuses the create without one.
     pub likely_parents: Vec<(String, &'static str)>,
-    /// What to run instead of a retry when the search a failed GitHub create
-    /// asks for finds the issue.
+    /// What to run instead of a retry when the search a failed create asks
+    /// for finds the ticket.
     pub if_found: Option<String>,
 }
 
@@ -63,11 +61,67 @@ pub(crate) fn run(args: CreateArgs) -> Result<()> {
 /// is an error; one after it is in [`Created::fields`].
 pub(crate) fn create(args: &CreateArgs) -> Result<Created> {
     let start = super::start(&args.dir);
-    let (sel, cfg, tracker) = super::ticket_tracker("create", &start, args.config.as_deref())?;
-    match tracker {
-        TicketTracker::Linear => linear(args, &sel, &cfg),
-        TicketTracker::Github => github(args, &start, &sel, &cfg),
+    let (sel, cfg, kind) = super::ticket_tracker("create", &start, args.config.as_deref())?;
+    let required = write::required_field(kind, cfg.ticket.fields.for_tracker(kind))?;
+    let Checked {
+        decls,
+        input,
+        resolved,
+        report,
+        caller,
+    } = checked(args, &sel, &cfg, kind)?;
+    if let Some(field) = required.filter(|f| !resolved.fields.contains_key(*f)) {
+        let field = field.to_string();
+        bail!(
+            "{} refused, nothing was written:\n{}",
+            args.verb,
+            fields::message(decls, &[fields::Problem::Missing { field }])
+        );
     }
+    let writer = write::writer_for(kind, &cfg.github, &sel.forge.repos)?;
+
+    let rendered = render::render(
+        &cfg,
+        args.verb,
+        render::Title::Input(&args.title),
+        Some(args.body.as_deref().unwrap_or_default()),
+        &input.template,
+        &render::shown(decls, &resolved),
+        caller,
+    )?;
+    let given = Resolved {
+        nones: Default::default(),
+        ..resolved
+    };
+    let fields = Fields {
+        decls,
+        resolved: &given,
+    };
+    let created = writer
+        .create(&rendered.title, &rendered.body, fields)
+        .map_err(|e| not_created(args, &rendered.title, e))?;
+    let ticket = created.ticket;
+    let (id, key) = (ticket.id.clone(), ticket.key.clone());
+    let title = ticket.title.as_deref().unwrap_or(&rendered.title);
+    println!("{}\t{title}", ticket.link);
+    note_origin(args.verb, &key, created.origin, ticket.archived);
+
+    let problems = field_write::lines(&given, &writer.finish(ticket, fields));
+    field_write::warn(decls, &report);
+    let mut failure = format!(
+        "{key} was created, but the fields above did not take. Set them with `devkit ticket edit \
+         {id} --arg <field>=...`"
+    );
+    if !writer.repeats_safely() {
+        failure.push_str(&format!(
+            "; rerunning `{}` would file a second ticket",
+            args.verb
+        ));
+    }
+    Ok(Created {
+        key,
+        fields: field_write::fail_on(&problems, failure),
+    })
 }
 
 /// A create's arguments split and its fields resolved and checked, refusing
@@ -130,183 +184,50 @@ fn likely_parents(
     (!flags.is_empty()).then(|| format!("likely: {}", flags.join(", or ")))
 }
 
-fn github(args: &CreateArgs, start: &str, sel: &Selected, cfg: &Config) -> Result<Created> {
-    let Checked {
-        decls,
-        input,
-        resolved,
-        report,
-        caller,
-    } = checked(args, sel, cfg, TrackerKind::Github)?;
-
-    let rendered = render::render(
-        cfg,
-        args.verb,
-        render::Title::Input(&args.title),
-        Some(args.body.as_deref().unwrap_or_default()),
-        &input.template,
-        &render::shown(decls, &resolved),
-        caller,
-    )?;
-    let repo = sel.forge.repos.issues()?;
-    let mut gh: Vec<String> = [
-        "issue",
-        "create",
-        "--title",
-        &rendered.title,
-        "--body",
-        &rendered.body,
-    ]
-    .map(String::from)
-    .into();
-    gh.extend(github_fields::create_flags(decls, &resolved));
-    let refs: Vec<&str> = gh.iter().map(String::as_str).collect();
-    let out = devkit_common::cmd::gh_capture(&refs, repo, start).with_context(|| {
-        let found = match &args.if_found {
-            Some(run) => format!(": if it is there, run `{run}` instead of retrying"),
-            None => ", so a retry does not file it twice".to_string(),
-        };
-        format!(
-            "`gh issue create` failed, and the issue may have been created anyway: search {} \
-             for the title `{}` before retrying{found}",
-            repo.slug, rendered.title
-        )
-    })?;
-    let url = out
-        .lines()
-        .rev()
-        .find(|l| l.contains("://"))
-        .context("`gh issue create` printed no issue URL")?
-        .trim()
-        .to_string();
-    println!("{url}\t{}", rendered.title);
-    let unread = || {
-        let recover = args
-            .if_found
-            .as_ref()
-            .map(|run| format!("; run `{run}` once that is fixed"))
-            .unwrap_or_default();
-        format!(
-            "the issue was created at {url}, but devkit cannot read it from that URL. Rerunning \
-             `{}` would file a second issue{recover}",
-            args.verb
-        )
-    };
-    let tracker = &sel.tracker.tracker;
-    // The field writes below go to the issues repository, so an issue filed
-    // anywhere else is refused here.
-    tracker.issue_ref(&url).with_context(unread)?;
-    let key = tracker.ticket_key(&url).with_context(unread)?;
-
-    let number = field_write::number_of(&url).with_context(unread)?;
-    let writer = GithubFieldWriter::new(repo.clone(), cfg.github.project.clone(), start);
-    let written = fields::Resolved {
-        nones: Default::default(),
-        ..resolved
-    };
-    let problems = field_write::write_and_verify(
-        &writer,
-        number,
-        decls,
-        &written,
-        None,
-        &github_fields::on_create(decls),
-    );
-    field_write::warn(decls, &report);
-    let fields = field_write::fail_on(
-        &problems,
-        format!(
-            "issue #{number} was created ({url}), but the fields above did not take. Set them \
-             with `devkit ticket edit {number} --arg <field>=...`; rerunning `{}` would file a \
-             second issue",
-            args.verb
-        ),
-    );
-    Ok(Created { key, fields })
-}
-
-fn linear(args: &CreateArgs, sel: &Selected, cfg: &Config) -> Result<Created> {
-    let team_field = cfg
-        .ticket
-        .fields
-        .for_tracker(TrackerKind::Linear)
-        .iter()
-        .find(|(_, d)| d.r#where == Some(Place::Team))
-        .map(|(name, _)| name.clone())
-        .context(
-            "a Linear ticket needs a team, and no field declares one. Declare it in devkit.toml \
-             as `[ticket.fields.linear.team]` with `type = \"enum\"`, `where = \"team\"` and \
-             each team as `values = [{ name = \"ENG\", id = \"<team id>\" }]`",
-        )?;
-    let Checked {
-        decls,
-        input,
-        resolved,
-        report,
-        caller,
-    } = checked(args, sel, cfg, TrackerKind::Linear)?;
-    let team = resolved
-        .fields
-        .get(&team_field)
-        .map(|v| linear_fields::written_ids(v))
-        .and_then(|ids| ids.into_iter().next());
-    let Some(team) = team else {
-        bail!(
-            "{} refused, nothing was written:\n{}",
-            args.verb,
-            fields::message(decls, &[fields::Problem::Missing { field: team_field }])
-        );
-    };
-    let key = field_write::linear_key()?;
-
-    let rendered = render::render(
-        cfg,
-        args.verb,
-        render::Title::Input(&args.title),
-        Some(args.body.as_deref().unwrap_or_default()),
-        &input.template,
-        &render::shown(decls, &resolved),
-        caller,
-    )?;
-    let written = fields::Resolved {
-        nones: Default::default(),
-        ..resolved
-    };
-    let writer = LinearFieldWriter::new(key);
-    let refs = writer.refs(&linear_fields::issue_refs(decls, &written))?;
-    let id = linear_fields::create_id(&team, &rendered.title, &rendered.body);
-    let create =
-        linear_fields::create_input(id, &rendered.title, &rendered.body, decls, &written, &refs)?;
-    let created = writer
-        .create(&create)
-        .map_err(|e| field_write::linear_refused(e, decls, &written))?;
-    let issue = created.issue;
-    let ident = issue.identifier.clone();
-    println!("{}\t{}", field_write::linear_link(&issue), issue.title);
-    match created.origin {
-        Origin::This => {}
+/// Say on stderr when an earlier run may have filed the ticket.
+fn note_origin(verb: &str, key: &str, origin: Origin, archived: bool) {
+    match origin {
+        Origin::This => return,
         Origin::Earlier => eprintln!(
-            "note: {ident} already had this create's id, so an earlier run of the same \
-             `{verb}` filed it; no second ticket was filed",
-            verb = args.verb
+            "note: {key} already had this create's id, so an earlier run of the same `{verb}` \
+             filed it; no second ticket was filed"
         ),
         Origin::Unanswered => eprintln!(
-            "note: Linear did not answer the create, but has {ident} under its id: this run or \
-             an earlier run of the same `{verb}` filed it, and no second ticket was filed",
-            verb = args.verb
+            "note: the tracker did not answer the create, but has {key} under its id: this run or \
+             an earlier run of the same `{verb}` filed it, and no second ticket was filed"
         ),
     }
-    if created.origin != Origin::This && issue.archived {
-        eprintln!("note: {ident} is archived or in the trash");
+    if archived {
+        eprintln!("note: {key} is archived or in the trash");
     }
-    let (_, problems) = field_write::linear_finish(&writer, issue, decls, &written, &refs, false);
-    field_write::warn(decls, &report);
-    let fields = field_write::fail_on(
-        &problems,
-        format!(
-            "{ident} was created, but the fields above did not take. Set them with `devkit \
-             ticket edit {ident} --arg <field>=...`"
-        ),
-    );
-    Ok(Created { key: ident, fields })
+}
+
+/// What a failed create of a ticket titled `title` tells the caller to do.
+fn not_created(args: &CreateArgs, title: &str, e: CreateError) -> anyhow::Error {
+    match e {
+        CreateError::RepeatSafe(error) => error,
+        CreateError::MaybeFiled { place, error } => {
+            let found = match &args.if_found {
+                Some(run) => format!(": if it is there, run `{run}` instead of retrying"),
+                None => ", so a retry does not file it twice".to_string(),
+            };
+            error.context(format!(
+                "the create failed, and the ticket may have been created anyway: search {place} \
+                 for the title `{title}` before retrying{found}"
+            ))
+        }
+        CreateError::Elsewhere { url, error } => {
+            println!("{url}\t{title}");
+            let recover = args
+                .if_found
+                .as_ref()
+                .map(|run| format!("; run `{run}` once that is fixed"))
+                .unwrap_or_default();
+            error.context(format!(
+                "the ticket was created at {url}, but devkit cannot write its fields there. \
+                 Rerunning `{}` would file a second ticket{recover}",
+                args.verb
+            ))
+        }
+    }
 }
