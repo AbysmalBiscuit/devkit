@@ -30,7 +30,7 @@ pub(super) fn board_fields(slug: &str, project: &ProjectRef, field: &str) -> Str
       }}
     }}
   }}"#,
-        po = Value::from(project.owner.as_deref().unwrap_or(repo_owner)),
+        po = Value::from(project.owner_or(repo_owner)),
         p = project.number,
         f = Value::from(field),
     )
@@ -39,10 +39,7 @@ pub(super) fn board_fields(slug: &str, project: &ProjectRef, field: &str) -> Str
 /// The API that reads and writes `project`, with the token of the project's own
 /// owner, which may not own `repo`.
 pub(super) fn board_api(repo: &Repo, project: &ProjectRef) -> Api {
-    Api::for_owner(
-        &repo.host,
-        project.owner.as_deref().unwrap_or_else(|| repo.owner()),
-    )
+    Api::for_owner(&repo.host, project.owner_or(repo.owner()))
 }
 
 /// One query reading the project's status field alone.

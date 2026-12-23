@@ -76,7 +76,7 @@ fn board(slug: &str, project: &ProjectRef, after: Option<&str>) -> String {
     let owner = slug.split_once('/').map_or(slug, |(o, _)| o);
     format!(
         "repositoryOwner(login: {}) {{ ... on ProjectV2Owner {{ projectV2(number: {}) {{ {} }} }} }}",
-        Json::from(project.owner.as_deref().unwrap_or(owner)),
+        Json::from(project.owner_or(owner)),
         project.number,
         list(
             "fields",
