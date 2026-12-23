@@ -475,6 +475,9 @@ fn rest_assigned(
         .filter_map(|v| Some((v["number"].as_u64()?, v)))
         .collect();
     on_page(issues.len());
+    if rest_lacks_status(issues.iter().map(|(_, v)| *v)) {
+        report_unavailable(slug, place);
+    }
     let events = each(&issues, |(n, _)| {
         rest_pages(api, &format!("/repos/{slug}/issues/{n}/events"))
     });
@@ -773,6 +776,20 @@ fn parse_reference(s: &str, host: &str) -> Option<(String, u64)> {
     parse_issue_url(s, host).or_else(|| parse_ticket_key(s))
 }
 
+/// Say on stderr that the server's issues have no statuses, when the config
+/// names them as the source.
+fn report_unavailable(slug: &str, place: Option<&StatusPlace>) {
+    if let Some(StatusPlace::Issue { explicit: true }) = place {
+        eprintln!("{:#}", unavailable(slug));
+    }
+}
+
+/// Whether REST issues come from a server without issue statuses, which leaves
+/// the `status` key out.
+fn rest_lacks_status<'a>(mut issues: impl Iterator<Item = &'a serde_json::Value>) -> bool {
+    issues.any(|v| v.get("status").is_none())
+}
+
 // --- the adapter -------------------------------------------------------------
 
 pub struct GithubTracker {
@@ -792,7 +809,7 @@ impl GithubTracker {
         }
     }
 
-    /// This tracker, reading synced tickets' statuses from `place`.
+    /// This tracker, reading issues' statuses from `place`.
     pub fn with_status_place(self, place: Option<StatusPlace>) -> GithubTracker {
         GithubTracker { place, ..self }
     }
@@ -809,9 +826,7 @@ impl GithubTracker {
     ) -> Result<serde_json::Value> {
         match self.api.graphql_or_gh(&build(*place), send) {
             Err(e) if place.is_some() && field_missing(&e) => {
-                if let Some(StatusPlace::Issue { explicit: true }) = place {
-                    eprintln!("{:#}", unavailable(&self.repo.slug));
-                }
+                report_unavailable(&self.repo.slug, *place);
                 *place = None;
                 self.api.graphql_or_gh(&build(None), send)
             }
@@ -908,6 +923,15 @@ impl Tracker for GithubTracker {
                     self.api
                         .rest(Method::GET, &issue_path(&self.repo.slug, *n), None)
                 });
+                let read = found.iter().filter_map(|v| {
+                    v.as_ref()
+                        .ok()?
+                        .as_ref()
+                        .filter(|v| v.get("pull_request").is_none())
+                });
+                if rest_lacks_status(read) {
+                    report_unavailable(&self.repo.slug, self.place.as_ref());
+                }
                 numbered
                     .iter()
                     .zip(found)

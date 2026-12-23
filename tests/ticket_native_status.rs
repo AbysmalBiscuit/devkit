@@ -429,3 +429,34 @@ fn the_missing_status_field_is_reported_for_an_explicit_source() {
     assert!(stderr.contains("[github] status_source"), "{stderr}");
     assert!(stdout.contains("open now: 1"), "{stdout}");
 }
+
+#[test]
+fn the_missing_status_field_is_reported_over_rest() {
+    let issues = &ISSUES[..2];
+    let (fake, _origin) = status_project(issues);
+    fake.github_keys("status_source = \"issue\"");
+    fake.refuse_graphql();
+    for issue in issues {
+        let mut body: Value = serde_json::from_str(&rest_issue(issue)).unwrap();
+        body.as_object_mut().unwrap().remove("status");
+        fake.answer(
+            &format!("rest_issue_{}.json", issue.number),
+            &body.to_string(),
+        );
+    }
+
+    let out = fake.issue(&["status"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert!(out.status.success(), "{out:?}\n{}", fake.calls());
+    assert_eq!(
+        stderr.matches("[github] status_source").count(),
+        1,
+        "{stderr}"
+    );
+    for issue in issues {
+        let line = row(&stdout, &format!("lev/{}", issue.number));
+        assert!(line.contains("Open"), "{line}");
+    }
+}
