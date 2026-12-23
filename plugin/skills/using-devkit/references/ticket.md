@@ -95,7 +95,7 @@ The `issue` source has these rules:
 
 `ticket event <event> [ID|URL]` reruns one event by hand, for the worktree's own ticket when no id is given: it retries a failed move or shows its error, whatever the record says. It prints what it did: the move, that the ticket is already there, or that its status is not in `from`. `devkit doctor`'s `ticket_events` row lists each transition. On GitHub it also checks that the source has every status name and that an event can move to each `to`. That proves the token can read the source but not that it can write: a token with only `read:project` passes the row and fails on the first move. The `status_source` row names the source in use. On Linear it only lists them, since a team's states are known once an issue is read, so an unknown name surfaces on the first move.
 
-With the `project` source the token needs the `project` scope. Without it each move fails naming the remedy: `gh auth refresh -s project` for a token `gh` supplies, or reissuing the variable it came from (`GH_TOKEN`, say) with `project` for a token from the environment.
+With the `project` source the token needs the `project` scope. Without it each move fails naming the remedy: `gh auth refresh -s project` for a token `gh` supplies, or reissuing the variable it came from (`GH_TOKEN`, say) with `project` for a token from the environment. For a stored token, replace it with one that can write projects: `devkit auth github --token <token>`.
 
 ## `dashboard`
 

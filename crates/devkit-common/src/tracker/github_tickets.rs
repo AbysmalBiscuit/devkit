@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     forge::{Repo, rest::encode},
-    github::{Api, Method, each, graphql_refused},
+    github::{Api, Method, TokenSource, each, graphql_refused},
 };
 
 /// The board a sync reads statuses from: `[github] project` and its status
@@ -432,7 +432,26 @@ impl GithubTickets<'_> {
         }
         let mut out = Vec::new();
         for (repo, numbers) in by_repo {
-            out.extend(self.read_in(&repo, &numbers, place)?);
+            let api = Api::for_repo(&Repo {
+                host: self.repo.host.clone(),
+                slug: repo.clone(),
+            });
+            // A stored token of another owner cannot read this project's board.
+            let repo_place = match place {
+                Some(StatusPlace::Project(_))
+                    if matches!(api.token_source(), TokenSource::Stored(_))
+                        && !api.same_token(self.api) =>
+                {
+                    None
+                }
+                other => other.cloned(),
+            };
+            let tickets = GithubTickets {
+                repo: self.repo,
+                api: &api,
+                place: repo_place,
+            };
+            out.extend(tickets.read_in(&repo, &numbers, tickets.place.as_ref())?);
         }
         out.retain(|t| keys.iter().any(|k| k.eq_ignore_ascii_case(&t.key)));
         Ok(out)

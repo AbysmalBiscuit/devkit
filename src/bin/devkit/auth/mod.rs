@@ -5,7 +5,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use devkit_common::{
-    github::{self, TokenSource},
+    forge::{Repo, remote::same_host},
+    github::{self, Api, TokenSource},
     progress::Steps,
     secrets, slack,
     tracker::linear,
@@ -27,11 +28,19 @@ fn store_slack(path: &Path, token: &str) -> Result<()> {
     secrets::store_at(path, "slack_token", token)
 }
 
-pub fn run(provider: Provider, token: Option<String>, login: SupabaseLogin) -> Result<()> {
+pub fn run(
+    provider: Provider,
+    token: Option<String>,
+    owner: Option<String>,
+    login: SupabaseLogin,
+) -> Result<()> {
     if !matches!(provider, Provider::Supabase) && login.any() {
         anyhow::bail!(
             "--with, --email, --password and --url apply to `devkit auth supabase` alone"
         );
+    }
+    if !matches!(provider, Provider::Github) && owner.is_some() {
+        anyhow::bail!("--owner applies to `devkit auth github` alone");
     }
     if let Provider::Supabase = provider {
         anyhow::ensure!(
@@ -41,14 +50,7 @@ pub fn run(provider: Provider, token: Option<String>, login: SupabaseLogin) -> R
         return supabase::run(login);
     }
     if let Provider::Github = provider {
-        // Reporting has nowhere to put a token. Accepting one and discarding it
-        // would leave the caller believing devkit now holds their credential.
-        anyhow::ensure!(
-            token.is_none(),
-            "devkit stores no GitHub credential: `devkit auth github` reports the \
-             identity devkit resolves from GH_TOKEN, GITHUB_TOKEN or `gh auth token`"
-        );
-        return run_github();
+        return github(token, owner);
     }
     let token = acquire(provider, token)?;
     let path = secrets::secrets_path();
@@ -77,30 +79,70 @@ pub fn run(provider: Provider, token: Option<String>, login: SupabaseLogin) -> R
     Ok(())
 }
 
-fn acquire(provider: Provider, token: Option<String>) -> Result<String> {
-    if let Some(t) = token {
-        return Ok(t.trim().to_string());
+/// The token on standard input, trimmed, or `None` when standard input is a
+/// terminal.
+fn piped_stdin() -> Result<Option<String>> {
+    if std::io::stdin().is_terminal() {
+        return Ok(None);
     }
-    if !std::io::stdin().is_terminal() {
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .context("reading token from stdin")?;
-        return Ok(buf.trim().to_string());
-    }
+    let mut buf = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buf)
+        .context("reading token from stdin")?;
+    Ok(Some(buf.trim().to_string()))
+}
+
+fn prompt_token(provider: Provider) -> Result<String> {
     eprintln!("{}", hint(provider));
     let entered = rpassword::prompt_password(format!("Paste your {} token: ", provider.label()))
         .context("reading token")?;
     Ok(entered.trim().to_string())
 }
 
+fn acquire(provider: Provider, token: Option<String>) -> Result<String> {
+    if let Some(t) = token {
+        return Ok(t.trim().to_string());
+    }
+    match piped_stdin()? {
+        Some(t) => Ok(t),
+        None => prompt_token(provider),
+    }
+}
+
 fn hint(provider: Provider) -> &'static str {
     match provider {
         Provider::Linear => "Create a Personal API Key at https://linear.app/settings/api",
         Provider::Slack => "Create a bot token on your Slack app's OAuth & Permissions page",
-        Provider::Github => "run: gh auth login",
+        Provider::Github => {
+            "Create a fine-grained token at https://github.com/settings/personal-access-tokens"
+        }
         Provider::Supabase => "run: devkit auth supabase",
     }
+}
+
+fn github(token: Option<String>, owner: Option<String>) -> Result<()> {
+    match github_token(token, owner.is_some())? {
+        Some(token) => store_github(&token, owner),
+        None if owner.is_some() => anyhow::bail!("no token given"),
+        None => report_github(),
+    }
+}
+
+/// The GitHub token to store: the flag, else the token on standard input, else
+/// a prompt when an owner is named and standard input is a terminal.
+fn github_token(flag: Option<String>, owner_given: bool) -> Result<Option<String>> {
+    if let Some(flag) = flag {
+        let token = flag.trim().to_string();
+        anyhow::ensure!(!token.is_empty(), "no token given");
+        return Ok(Some(token));
+    }
+    if let Some(piped) = piped_stdin()?.filter(|t| !t.is_empty()) {
+        return Ok(Some(piped));
+    }
+    if owner_given && std::io::stdin().is_terminal() {
+        return Ok(Some(prompt_token(Provider::Github)?).filter(|t| !t.is_empty()));
+    }
+    Ok(None)
 }
 
 /// One `gh` account on one host, as `gh auth status --json hosts` reports it.
@@ -111,10 +153,10 @@ struct GhHost {
 }
 
 /// Parse the `hosts` map from `gh auth status --json hosts` (the inner object
-/// keyed by host, not the `{"hosts": …}` envelope). Anything malformed — a
-/// missing map, a host whose value is not an array, an entry with no `login`
-/// — degrades to leaving that entry out. This is a diagnostic, not a gate: it
-/// never errors and never fails the command.
+/// keyed by host, not the `{"hosts": ...}` envelope). Anything malformed, such
+/// as a missing map, a host whose value is not an array, or an entry with no
+/// `login`, degrades to leaving that entry out. This is a diagnostic, not a
+/// gate: it never errors and never fails the command.
 fn parse_gh_hosts(hosts: &serde_json::Value) -> Vec<GhHost> {
     let Some(map) = hosts.as_object() else {
         return Vec::new();
@@ -137,40 +179,36 @@ fn parse_gh_hosts(hosts: &serde_json::Value) -> Vec<GhHost> {
 fn source_label(source: TokenSource) -> String {
     match source {
         TokenSource::Env(var) => var.to_string(),
+        TokenSource::Stored(whose) => format!("the one stored for {whose}"),
         TokenSource::Gh => "gh auth token".to_string(),
         TokenSource::None => "none".to_string(),
     }
 }
 
-/// Report devkit's GitHub identity: which token it would send, and who that
-/// token belongs to. `gh`'s active account is listed separately, below the
-/// identity line — it is what `gh` itself would use, which is the same
-/// account only when the token came from `gh auth token` (`TokenSource::Gh`).
-/// With `GH_TOKEN`/`GITHUB_TOKEN` set, devkit's identity and gh's active
-/// account can differ, and reporting the wrong one is worse than reporting
-/// neither. `viewer` is the login, or why looking it up failed.
-fn github_report(
-    token_source: TokenSource,
-    viewer: Result<&str, &str>,
-    hosts: &[GhHost],
-) -> String {
+/// One identity line per token devkit would send, then `gh`'s accounts. `gh`'s
+/// active account is the same identity only for `TokenSource::Gh`, so the
+/// accounts are listed below the identities as diagnostics.
+fn github_report(identities: &[(TokenSource, Result<String, String>)], hosts: &[GhHost]) -> String {
     let mut out = String::new();
-    match (token_source, viewer) {
-        (TokenSource::None, _) => {
-            out.push_str("✗ github: no token found\n");
-            out.push_str("  set GH_TOKEN or GITHUB_TOKEN, or run: gh auth login\n");
-        }
-        (source, Ok(login)) => {
-            out.push_str(&format!(
-                "✓ github: {login}  (token from {})\n",
-                source_label(source)
-            ));
-        }
-        (source, Err(why)) => {
-            out.push_str(&format!(
-                "⚠ github: token from {} but could not resolve the identity\n  {why}\n",
-                source_label(source)
-            ));
+    for (source, viewer) in identities {
+        match (source, viewer) {
+            (TokenSource::None, _) => {
+                out.push_str("✗ github: no token found\n");
+                out.push_str("  set GH_TOKEN or GITHUB_TOKEN, or run: gh auth login\n");
+                out.push_str("  or run: devkit auth github --token <token>\n");
+            }
+            (source, Ok(login)) => {
+                out.push_str(&format!(
+                    "✓ github: {login}  (token from {})\n",
+                    source_label(*source)
+                ));
+            }
+            (source, Err(why)) => {
+                out.push_str(&format!(
+                    "⚠ github: token from {} but could not resolve the identity\n  {why}\n",
+                    source_label(*source)
+                ));
+            }
         }
     }
     if !hosts.is_empty() {
@@ -179,7 +217,10 @@ fn github_report(
             let marker = if h.active { "*" } else { " " };
             out.push_str(&format!("  {marker} {} ({})\n", h.login, h.host));
         }
-        if !matches!(token_source, TokenSource::Gh) {
+        if identities
+            .iter()
+            .any(|(source, _)| !matches!(source, TokenSource::Gh))
+        {
             out.push_str(
                 "  (devkit's identity above comes from the token, not gh's active account)\n",
             );
@@ -195,39 +236,85 @@ fn gh_auth_status_hosts() -> serde_json::Value {
         .unwrap_or_default()
 }
 
-/// The GitHub host this project uses: its forge's when that forge is GitHub
-/// (GitHub Enterprise included), github.com otherwise.
-fn github_api() -> github::Api {
+/// The GitHub host this project uses (its forge's when that forge is GitHub,
+/// GitHub Enterprise included, github.com otherwise), and the project's
+/// repositories on that host.
+fn github_project() -> (String, Vec<Repo>) {
     let cfg = devkit_ports::load::load(None, Path::new(".")).ok();
     let (forge, gh) = match cfg {
         Some(l) => (l.config.forge, l.config.github),
         None => Default::default(),
     };
     let resolved = devkit_common::forge::resolve(&forge, &gh, ".", None);
-    github::Api::new(resolved.repos.github_host())
+    let host = resolved.repos.github_host().to_string();
+    let repos = [resolved.repos.prs(), resolved.repos.issues()]
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|repo| same_host(&repo.host, &host))
+        .cloned()
+        .collect();
+    (host, repos)
 }
 
-fn run_github() -> Result<()> {
-    let api = github_api();
-    let source = api.token_source();
-    let viewer = match source {
-        TokenSource::None => Err("no token".to_string()),
-        TokenSource::Env(_) | TokenSource::Gh => api
-            .rest_get("/user")
-            .map_err(|e| format!("{e:#}"))
-            .and_then(|v| {
-                v.get("login")
-                    .and_then(|l| l.as_str())
-                    .map(String::from)
-                    .ok_or_else(|| "GitHub's /user response has no login".to_string())
-            }),
+fn store_github(token: &str, owner: Option<String>) -> Result<()> {
+    let (host, repos) = github_project();
+    let owner = match owner {
+        Some(owner) => owner,
+        None => repos
+            .first()
+            .map(|repo| repo.owner().to_string())
+            .context("no GitHub repository here to take the owner from: pass --owner")?,
     };
-    let hosts_resp = gh_auth_status_hosts();
-    let hosts = parse_gh_hosts(&hosts_resp["hosts"]);
-    print!(
-        "{}",
-        github_report(source, viewer.as_deref().map_err(String::as_str), &hosts)
+    anyhow::ensure!(
+        !owner.is_empty()
+            && owner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        "--owner must be a GitHub account name of ASCII letters, digits, '-' and '_'"
     );
+    let login = Steps::new()
+        .during("Validating GitHub token...", || {
+            github::validate(&host, token)
+        })
+        .context("validating GitHub token")?;
+    let path = secrets::secrets_path();
+    secrets::store_github_token_at(&path, &host, &owner, token)?;
+    println!("✓ github: {login}, for repositories of {owner} on {host}");
+    println!("  saved to {}", path.display());
+    if let Some(var) = github::env_override(&host) {
+        println!("  {var} is set, and wins over a stored token");
+    }
+    Ok(())
+}
+
+fn report_github() -> Result<()> {
+    let (host, repos) = github_project();
+    let apis: Vec<Api> = if repos.is_empty() {
+        vec![Api::new(&host)]
+    } else {
+        repos.iter().map(Api::for_repo).collect()
+    };
+    let identities: Vec<(TokenSource, Result<String, String>)> = github::by_token(apis)
+        .into_iter()
+        .map(|(api, _)| {
+            let source = api.token_source();
+            let viewer = match source {
+                TokenSource::None => Err("no token".to_string()),
+                TokenSource::Env(_) | TokenSource::Stored(_) | TokenSource::Gh => api
+                    .rest_get("/user")
+                    .map_err(|e| format!("{e:#}"))
+                    .and_then(|v| {
+                        v.get("login")
+                            .and_then(|l| l.as_str())
+                            .map(String::from)
+                            .ok_or_else(|| "GitHub's /user response has no login".to_string())
+                    }),
+            };
+            (source, viewer)
+        })
+        .collect();
+    let hosts = parse_gh_hosts(&gh_auth_status_hosts()["hosts"]);
+    print!("{}", github_report(&identities, &hosts));
     Ok(())
 }
 
@@ -257,11 +344,14 @@ mod tests {
         // gh account is not the identity devkit uses, and reporting it
         // as such would mislead precisely the user who most needs the
         // answer.
-        let out = github_report(TokenSource::Env("GH_TOKEN"), Ok("ci-bot"), &[GhHost {
-            login: "a-human".into(),
-            host: "github.com".into(),
-            active: true,
-        }]);
+        let out = github_report(
+            &[(TokenSource::Env("GH_TOKEN"), Ok("ci-bot".to_string()))],
+            &[GhHost {
+                login: "a-human".into(),
+                host: "github.com".into(),
+                active: true,
+            }],
+        );
         assert!(out.contains("ci-bot"), "{out}");
         assert!(out.contains("GH_TOKEN"), "{out}");
         // The gh accounts are secondary diagnostics, below the identity line.
@@ -271,37 +361,49 @@ mod tests {
         );
     }
 
-    /// The guard fires before any lookup, so this exercises the real entry
-    /// point without reaching the network.
     #[test]
-    fn a_token_handed_to_github_is_refused_rather_than_discarded() {
-        let e = run(
-            Provider::Github,
-            Some("ghp_x".into()),
-            SupabaseLogin::default(),
-        )
-        .unwrap_err();
-        let msg = format!("{e:#}");
-        assert!(msg.contains("stores no GitHub credential"), "{msg}");
-        assert!(msg.contains("GH_TOKEN"), "{msg}");
+    fn a_stored_token_names_the_owner_it_is_stored_for() {
+        let out = github_report(
+            &[(TokenSource::Stored("github.com/acme"), Ok("me".to_string()))],
+            &[],
+        );
+        assert!(out.contains("✓ github: me"), "{out}");
+        assert!(out.contains("the one stored for github.com/acme"), "{out}");
+    }
+
+    #[test]
+    fn each_token_source_prints_its_own_identity_line() {
+        let out = github_report(
+            &[
+                (TokenSource::Env("GH_TOKEN"), Ok("ci-bot".to_string())),
+                (
+                    TokenSource::Stored("github.com/acme"),
+                    Ok("human".to_string()),
+                ),
+            ],
+            &[],
+        );
+        assert_eq!(out.matches("✓ github:").count(), 2, "{out}");
+        assert!(out.contains("ci-bot") && out.contains("human"), "{out}");
     }
 
     #[test]
     fn a_failed_identity_lookup_says_why() {
         let why = "TLS certificate not trusted (UnknownIssuer)";
-        let out = github_report(TokenSource::Env("GH_TOKEN"), Err(why), &[]);
+        let out = github_report(&[(TokenSource::Env("GH_TOKEN"), Err(why.to_string()))], &[]);
         assert!(out.contains("could not resolve the identity"), "{out}");
         assert!(out.contains(why), "{out}");
     }
 
     #[test]
     fn no_token_prints_the_login_instruction() {
-        let out = github_report(TokenSource::None, Err("no token"), &[]);
+        let out = github_report(&[(TokenSource::None, Err("no token".to_string()))], &[]);
         assert!(out.contains("gh auth login"), "{out}");
         assert!(
             out.contains("GH_TOKEN") && out.contains("GITHUB_TOKEN"),
             "{out}"
         );
+        assert!(out.contains("devkit auth github --token <token>"), "{out}");
     }
 
     #[test]

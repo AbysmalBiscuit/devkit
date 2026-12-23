@@ -5,7 +5,10 @@
 //! stored. [`resolve_many`] can also ask Doppler between the two. The file is
 //! written `0600` and lives beside `config.toml`.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -28,9 +31,20 @@ pub struct Secrets {
     pub devkit_todo_database_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub devkit_rules_database_url: Option<String>,
+    /// GitHub tokens by host, then by repository owner, both lowercase.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub github_tokens: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Secrets {
+    pub fn github_token(&self, host: &str, owner: &str) -> Option<&str> {
+        self.github_tokens
+            .get(&host_key(host))?
+            .get(&owner.to_ascii_lowercase())
+            .map(|token| token.trim())
+            .filter(|token| !token.is_empty())
+    }
+
     fn get(&self, key: &str) -> Option<&str> {
         match key {
             "linear_api_key" => self.linear_api_key.as_deref(),
@@ -102,7 +116,22 @@ fn source_of(env_val: Option<String>, file_val: Option<String>) -> Source {
 
 fn load_from(path: &Path) -> Result<Secrets> {
     match std::fs::read_to_string(path) {
-        Ok(s) => toml::from_str(&s).with_context(|| format!("parsing {}", path.display())),
+        Ok(s) => toml::from_str(&s).map_err(|e| match e.span() {
+            Some(span) => {
+                let line = 1 + s.as_bytes()[..span.start]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count();
+                anyhow::anyhow!(
+                    "parsing {}: invalid TOML or an unexpected value on line {line}",
+                    path.display()
+                )
+            }
+            None => anyhow::anyhow!(
+                "parsing {}: invalid TOML or an unexpected value",
+                path.display()
+            ),
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Secrets::default()),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
@@ -138,6 +167,17 @@ pub fn store_at(path: &Path, key: &str, value: &str) -> Result<()> {
     write_to(path, &s)
 }
 
+/// Persist one GitHub token at `path`, preserving the others. Public for
+/// path-injected tests.
+pub fn store_github_token_at(path: &Path, host: &str, owner: &str, token: &str) -> Result<()> {
+    let mut s = load_from(path)?;
+    s.github_tokens
+        .entry(host_key(host))
+        .or_default()
+        .insert(owner.to_ascii_lowercase(), token.to_string());
+    write_to(path, &s)
+}
+
 /// Parse the secrets file; a missing file is an empty `Secrets`.
 pub fn load() -> Result<Secrets> {
     load_from(&secrets_path())
@@ -170,6 +210,19 @@ pub fn source(env_key: &str) -> Source {
         .get(&env_key.to_ascii_lowercase())
         .map(str::to_string);
     source_of(env_val, file_val)
+}
+
+/// The GitHub token for `owner` on `host` from the default-path file.
+pub fn github_token(host: &str, owner: &str) -> Option<&'static str> {
+    cached().github_token(host, owner)
+}
+
+fn host_key(host: &str) -> String {
+    let lower = host.to_ascii_lowercase();
+    lower
+        .strip_prefix("www.")
+        .unwrap_or(lower.as_str())
+        .to_string()
 }
 
 /// The Doppler project, and optionally config, that [`resolve_many`] reads.
@@ -308,6 +361,83 @@ mod tests {
         assert_eq!(s.linear_api_key.as_deref(), Some("k"));
         assert_eq!(s.slack_token.as_deref(), Some("xoxb"));
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn github_token_round_trips_across_case_and_www() {
+        let (_guard, p) = tmp();
+        store_github_token_at(&p, "GitHub.com", "Acme", "ghp_made_up_one").unwrap();
+        let s = load_from(&p).unwrap();
+        assert_eq!(
+            s.github_token("github.com", "acme"),
+            Some("ghp_made_up_one")
+        );
+        assert_eq!(
+            s.github_token("GITHUB.COM", "ACME"),
+            Some("ghp_made_up_one")
+        );
+        assert_eq!(
+            s.github_token("www.github.com", "Acme"),
+            Some("ghp_made_up_one")
+        );
+    }
+
+    #[test]
+    fn github_token_is_scoped_to_host_and_owner() {
+        let (_guard, p) = tmp();
+        store_github_token_at(&p, "github.com", "acme", "ghp_made_up_one").unwrap();
+        let s = load_from(&p).unwrap();
+        assert_eq!(s.github_token("ghe.example.com", "acme"), None);
+        assert_eq!(s.github_token("github.com", "beta"), None);
+    }
+
+    #[test]
+    fn blank_github_token_is_absent() {
+        let (_guard, p) = tmp();
+        store_github_token_at(&p, "github.com", "acme", "   ").unwrap();
+        let s = load_from(&p).unwrap();
+        assert_eq!(s.github_token("github.com", "acme"), None);
+    }
+
+    #[test]
+    fn github_token_store_keeps_other_entries() {
+        let (_guard, p) = tmp();
+        store_at(&p, "linear_api_key", "lin_made_up").unwrap();
+        store_github_token_at(&p, "github.com", "acme", "ghp_made_up_one").unwrap();
+        store_github_token_at(&p, "github.com", "beta", "ghp_made_up_two").unwrap();
+        let s = load_from(&p).unwrap();
+        assert_eq!(s.linear_api_key.as_deref(), Some("lin_made_up"));
+        assert_eq!(
+            s.github_token("github.com", "acme"),
+            Some("ghp_made_up_one")
+        );
+        assert_eq!(
+            s.github_token("github.com", "beta"),
+            Some("ghp_made_up_two")
+        );
+    }
+
+    #[test]
+    fn invalid_github_tokens_error_names_line_not_value() {
+        let (_guard, p) = tmp();
+        std::fs::write(
+            &p,
+            "linear_workspace = \"adaptyv\"\ngithub_tokens = \"ghp_made_up\"\n",
+        )
+        .unwrap();
+        let err = format!("{:#}", load_from(&p).unwrap_err());
+        assert!(!err.contains("ghp_made_up"), "{err}");
+        assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn no_github_token_leaves_table_out_of_file() {
+        let s = Secrets {
+            linear_api_key: Some("lin_made_up".into()),
+            ..Secrets::default()
+        };
+        let body = toml::to_string_pretty(&s).unwrap();
+        assert!(!body.contains("github_tokens"), "{body}");
     }
 
     #[test]

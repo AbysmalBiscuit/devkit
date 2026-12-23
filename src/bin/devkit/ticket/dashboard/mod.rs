@@ -97,10 +97,15 @@ pub fn run(args: DashboardArgs) -> Result<()> {
             devkit_common::secrets::resolve("LINEAR_API_KEY").unwrap_or_default()
         }
         devkit_common::tracker::TrackerKind::Github => {
-            devkit_common::github::Api::new(scope_forge.repos.github_host())
-                .token()
-                .unwrap_or_default()
-                .to_string()
+            let api = match scope_forge
+                .repos
+                .issues()
+                .or_else(|_| scope_forge.repos.prs())
+            {
+                Ok(repo) => devkit_common::github::Api::for_repo(repo),
+                Err(_) => devkit_common::github::Api::new(scope_forge.repos.github_host()),
+            };
+            api.token().unwrap_or_default().to_string()
         }
         devkit_common::tracker::TrackerKind::None => String::new(),
     };

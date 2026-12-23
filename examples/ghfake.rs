@@ -9,6 +9,11 @@
 //! from it, falling back to an empty answer when the file is absent, and every
 //! argument vector is appended to `gh.log` there.
 //!
+//! Each call also appends a line to `gh_env.log` there: the argument vector, a
+//! tab, `GH_TOKEN=` and its value or `-` when unset, a tab, then
+//! `GH_ENTERPRISE_TOKEN=` and its value or `-`. An `auth_token.txt` there is
+//! printed as the answer to `gh auth token`.
+//!
 //! A `refuse_graphql` file there makes every GraphQL-backed verb fail with
 //! HTTP 403, as the Claude Code cloud proxy does, while `gh api` REST calls
 //! still answer. A non-empty file is the stderr that failure prints. A
@@ -232,6 +237,25 @@ fn main() {
         // One write per line: concurrent fakes append to the same log, and
         // `writeln!` on an unbuffered `File` writes the newline separately.
         let _ = log.write_all(format!("{joined}\n").as_bytes());
+    }
+    if let Ok(mut log) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("gh_env.log"))
+    {
+        let token = |name: &str| std::env::var(name).unwrap_or_else(|_| "-".into());
+        let line = format!(
+            "{joined}\tGH_TOKEN={}\tGH_ENTERPRISE_TOKEN={}\n",
+            token("GH_TOKEN"),
+            token("GH_ENTERPRISE_TOKEN"),
+        );
+        let _ = log.write_all(line.as_bytes());
+    }
+    if joined.starts_with("auth token")
+        && let Ok(token) = std::fs::read_to_string(dir.join("auth_token.txt"))
+    {
+        print!("{token}");
+        return;
     }
 
     let hang = dir.join("hang");

@@ -3,7 +3,7 @@
 //! Split like `github.rs`: query builders and response parsers, tested over
 //! recorded responses, and a networked [`GithubWriter`] over them.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use devkit_config::{EventTransition, IssueEvent, ProjectRef};
 use serde_json::Value;
 
@@ -159,6 +159,12 @@ pub fn scope_remedy(source: TokenSource) -> anyhow::Error {
         TokenSource::Env(var) => anyhow!(
             "the GitHub token in {var} lacks the `project` scope; reissue {var} with `project`"
         ),
+        TokenSource::Stored(whose) => {
+            let owner = whose.rsplit('/').next().unwrap_or(whose);
+            anyhow!(
+                "the GitHub token stored for {whose} cannot use projects; store one that can with `devkit auth github --token <token> --owner {owner}`"
+            )
+        }
         TokenSource::Gh | TokenSource::None => {
             anyhow!("the GitHub token lacks the `project` scope; run `gh auth refresh -s project`")
         }
@@ -186,10 +192,11 @@ pub fn check(resp: &Value, source: TokenSource) -> Result<()> {
         .flatten()
         .find(|e| e["type"].as_str() != Some("NOT_FOUND"));
     match fatal {
-        Some(e) => bail!(
-            "GitHub GraphQL error: {}",
-            e["message"].as_str().unwrap_or("unknown error")
-        ),
+        Some(e) => Err(crate::github::graphql_failure(
+            e,
+            "GitHub GraphQL error",
+            source,
+        )),
         None => Ok(()),
     }
 }
@@ -267,7 +274,7 @@ pub struct GithubWriter {
 
 impl GithubWriter {
     pub fn new(repo: Repo, project: ProjectRef, field: String) -> Self {
-        let api = Api::new(&repo.host);
+        let api = Api::for_repo(&repo);
         GithubWriter {
             repo,
             api,

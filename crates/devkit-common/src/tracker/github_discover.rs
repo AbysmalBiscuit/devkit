@@ -277,7 +277,7 @@ pub fn fetch(
     status_field: &str,
     people: &HashMap<String, Person>,
 ) -> Result<Discovered> {
-    let api = Api::new(&repo.host);
+    let api = Api::for_repo(repo);
     let source = api.token_source();
     let send = |query: &str| -> Result<Json> {
         let resp = api.graphql_or_gh(query, Api::graphql_value)?;

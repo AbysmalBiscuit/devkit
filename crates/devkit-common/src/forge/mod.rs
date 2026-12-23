@@ -37,6 +37,13 @@ impl Repo {
     pub fn qualified(&self) -> String {
         format!("{}/{}", self.host, self.slug)
     }
+
+    /// The slug's first segment: the account a GitHub token is stored for.
+    pub fn owner(&self) -> &str {
+        self.slug
+            .split_once('/')
+            .map_or(self.slug.as_str(), |(owner, _)| owner)
+    }
 }
 
 /// A pull request, identified. `repo: None` means the input was a bare number
@@ -655,7 +662,13 @@ pub fn resolve(
     };
     let repos = build(github, cfg, pr_override, &hosts, &origin_slug);
     let forge: Box<dyn Forge> = match choice.kind {
-        ForgeKind::Github => Box::new(github::GithubForge::new(&choice.host)),
+        ForgeKind::Github => {
+            let forge = github::GithubForge::new(&choice.host);
+            Box::new(match repos.prs() {
+                Ok(repo) => forge.serving(repo),
+                Err(_) => forge,
+            })
+        }
         ForgeKind::Gitlab => Box::new(gitlab::GitlabForge::new(&choice.host)),
         ForgeKind::Forgejo => Box::new(forgejo::ForgejoForge::new(&choice.host)),
         ForgeKind::None => Box::new(none::NoForge::new(choice.reason.clone())),

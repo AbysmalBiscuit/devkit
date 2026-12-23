@@ -184,9 +184,9 @@ pub fn capture_bounded(program: &str, args: &[&str], timeout: Duration) -> Optio
         .then(|| String::from_utf8_lossy(&stdout).into_owned())
 }
 
-/// `gh <args...>` parsed as JSON.
-pub fn gh_json<T: serde::de::DeserializeOwned>(args: &[&str], cwd: &str) -> Result<T> {
-    let out = capture("gh", args, Some(cwd))?;
+/// What a `gh` command printed, parsed as JSON; nothing printed is an empty
+/// list.
+pub fn parse_gh_json<T: serde::de::DeserializeOwned>(out: &str) -> Result<T> {
     let trimmed = out.trim();
     let raw = if trimmed.is_empty() { "[]" } else { trimmed };
     serde_json::from_str(raw).with_context(|| "parsing gh JSON output")
@@ -210,9 +210,7 @@ pub fn gh_json_in<T: serde::de::DeserializeOwned>(
     repo: &crate::forge::Repo,
     cwd: &str,
 ) -> Result<T> {
-    let v = gh_args(args, repo);
-    let refs: Vec<&str> = v.iter().map(String::as_str).collect();
-    gh_json(&refs, cwd)
+    parse_gh_json(&gh_capture(args, repo, cwd)?)
 }
 
 /// `gh <args...> --repo <host>/<slug>`, capturing stdout. The mutating
@@ -221,7 +219,7 @@ pub fn gh_json_in<T: serde::de::DeserializeOwned>(
 pub fn gh_capture(args: &[&str], repo: &crate::forge::Repo, cwd: &str) -> Result<String> {
     let v = gh_args(args, repo);
     let refs: Vec<&str> = v.iter().map(String::as_str).collect();
-    capture("gh", &refs, Some(cwd))
+    crate::github::Api::for_repo(repo).gh(&refs, Some(cwd))
 }
 
 #[cfg(test)]

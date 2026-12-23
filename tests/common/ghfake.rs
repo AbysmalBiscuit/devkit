@@ -366,6 +366,37 @@ github = "sweeper[bot]"
         std::fs::read_to_string(self.bin.path().join("gh.log")).unwrap_or_default()
     }
 
+    /// Every `gh` call's arguments with its `GH_TOKEN` and
+    /// `GH_ENTERPRISE_TOKEN`, one tab-separated line per call.
+    pub fn gh_env(&self) -> String {
+        std::fs::read_to_string(self.bin.path().join("gh_env.log")).unwrap_or_default()
+    }
+
+    /// The secrets file under the run's `HOME`.
+    pub fn secrets_file(&self) -> std::path::PathBuf {
+        self.state.path().join(".config/devkit/secrets.toml")
+    }
+
+    /// Store `token` for `owner` on `host` in the secrets file, appending its
+    /// table when the file already exists.
+    pub fn store_github_token(&self, host: &str, owner: &str, token: &str) {
+        let path = self.secrets_file();
+        std::fs::create_dir_all(path.parent().expect("secrets dir")).expect("create secrets dir");
+        let mut toml = std::fs::read_to_string(&path).unwrap_or_default();
+        if !toml.is_empty() {
+            toml.push('\n');
+        }
+        toml.push_str(&format!(
+            "[github_tokens.\"{host}\"]\n{owner} = \"{token}\"\n"
+        ));
+        std::fs::write(&path, toml).expect("write secrets file");
+    }
+
+    /// Make `gh auth token` answer `token`, as a logged-in `gh` does.
+    pub fn gh_is_logged_in(&self, token: &str) {
+        std::fs::write(self.bin.path().join("auth_token.txt"), token).expect("write gh token");
+    }
+
     /// Run `devkit issue <args…>` in the project, against the fake `gh`. Every
     /// GitHub credential is stripped so the run resolves no bearer token and
     /// takes its `gh` fallback for each lookup.
@@ -525,6 +556,8 @@ github = "sweeper[bot]"
             .env_remove("GIT_CONFIG_GLOBAL")
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_ENTERPRISE_TOKEN")
+            .env_remove("GITHUB_ENTERPRISE_TOKEN")
             .env_remove("GH_HOST")
             .env_remove("GH_REPO")
             .env_remove("SLACK_TOKEN")

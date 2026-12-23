@@ -1,0 +1,597 @@
+//! GitHub tokens that `devkit auth github` stores per owner, and the one a run
+//! sends. Every token here is made up.
+
+#[path = "common/ghfake.rs"]
+mod ghfake;
+
+use std::{
+    io::Write,
+    process::{Output, Stdio},
+};
+
+use devkit_common::http::stub::{self, Route, Stub};
+
+const API_ENV: &str = "DEVKIT_TEST_GITHUB_API";
+const REQUIRE_REVIEWER: &str = "require_pr_reviewer = true";
+const GRAPHQL_REFUSED: &str = r#"{"message":"GitHub GraphQL is not available"}"#;
+const ACME_APP: &str = "\n[forge]\nkind = \"github\"\nrepo = \"acme/app\"\n\n[github]\nissues_repo = \"track/issues\"\nstatus_source = \"issue\"\n\n[tracker]\nkind = \"github\"\n\n[ticket.events.start]\nto = \"In progress\"\n";
+const PLANNING_STATUSES: &str = r#"[{"id":3,"name":"Todo","category":"planned"},{"id":4,"name":"In progress","category":"started"}]"#;
+
+#[test]
+fn a_token_github_accepts_is_stored_for_the_projects_owner() {
+    let fake = ghfake::Fake::without_pr("");
+    let api = ok_user();
+    let out = fake.devkit_here_with_env(&["auth", "github", "--token", "tok-o"], &[(
+        API_ENV,
+        &api.url(),
+    )]);
+    let output = text(&out);
+
+    assert!(out.status.success(), "the token must be accepted: {output}");
+    assert_eq!(
+        last_user_auth(&api).as_deref(),
+        Some("Bearer tok-o"),
+        "the token must be checked against /user: {output}"
+    );
+    assert_eq!(
+        stored(&fake, "github.com", "o").as_deref(),
+        Some("tok-o"),
+        "the token must be stored for the project's owner: {output}"
+    );
+    assert!(
+        !output.contains("tok-o"),
+        "the token must not be printed: {output}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("repositories of o on github.com") && stdout.contains("me"),
+        "stdout must name the owner and the login: {output}"
+    );
+}
+
+#[test]
+fn a_token_on_standard_input_is_stored() {
+    let fake = ghfake::Fake::without_pr("");
+    let api = ok_user();
+    let out = run_with_stdin(
+        &fake,
+        &["auth", "github"],
+        &[(API_ENV, &api.url())],
+        "tok-o\n",
+    );
+    let output = text(&out);
+
+    assert!(out.status.success(), "the token must be accepted: {output}");
+    assert_eq!(
+        last_user_auth(&api).as_deref(),
+        Some("Bearer tok-o"),
+        "the token from standard input must be checked against /user: {output}"
+    );
+    assert_eq!(
+        stored(&fake, "github.com", "o").as_deref(),
+        Some("tok-o"),
+        "the token from standard input must be stored for the owner: {output}"
+    );
+    assert!(
+        !output.contains("tok-o"),
+        "the token must not be printed: {output}"
+    );
+}
+
+#[test]
+fn owner_names_another_owner() {
+    let fake = ghfake::Fake::without_pr("");
+    let api = ok_user();
+    let out = fake.devkit_here_with_env(
+        &["auth", "github", "--token", "tok-o", "--owner", "Acme"],
+        &[(API_ENV, &api.url())],
+    );
+    let output = text(&out);
+
+    assert!(out.status.success(), "the token must be accepted: {output}");
+    assert_eq!(
+        stored(&fake, "github.com", "acme").as_deref(),
+        Some("tok-o"),
+        "--owner must store the token under that owner: {output}"
+    );
+    assert_eq!(
+        stored(&fake, "github.com", "o"),
+        None,
+        "the project's owner must not receive the token: {output}"
+    );
+}
+
+#[test]
+fn a_token_github_refuses_is_not_stored() {
+    let fake = ghfake::Fake::without_pr("");
+    let api = user_answers(401, r#"{"message":"Bad credentials"}"#);
+    let out = fake.devkit_here_with_env(&["auth", "github", "--token", "tok-o"], &[(
+        API_ENV,
+        &api.url(),
+    )]);
+    let output = text(&out);
+
+    assert!(!out.status.success(), "a refused token must fail: {output}");
+    assert!(
+        output.contains("Bad credentials"),
+        "the refusal must reach the output: {output}"
+    );
+    assert!(
+        !fake.secrets_file().exists(),
+        "a refused token must not create the secrets file: {output}"
+    );
+    assert!(
+        !output.contains("tok-o"),
+        "the token must not be printed: {output}"
+    );
+}
+
+#[test]
+fn no_token_and_no_flag_reports_the_identity() {
+    let fake = ghfake::Fake::without_pr("");
+    fake.store_github_token("github.com", "o", "tok-stored");
+    let before = std::fs::read_to_string(fake.secrets_file()).expect("read secrets file");
+    let api = ok_user();
+    let out = fake.devkit_here_with_env(&["auth", "github"], &[(API_ENV, &api.url())]);
+    let output = text(&out);
+
+    assert!(
+        out.status.success(),
+        "the stored token must verify: {output}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("me") && stdout.contains("github.com/o"),
+        "stdout must name the login and the host and owner: {output}"
+    );
+    assert!(
+        !output.contains("tok-stored"),
+        "the stored token must not be printed: {output}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fake.secrets_file()).expect("read secrets file"),
+        before,
+        "reporting the identity must leave the secrets file unchanged: {output}"
+    );
+}
+
+#[test]
+fn the_environment_wins_over_a_stored_token_and_a_stored_token_wins_over_gh() {
+    let fake = ghfake::Fake::without_pr("");
+    fake.store_github_token("github.com", "o", "tok-stored");
+    fake.gh_is_logged_in("tok-gh");
+    let api = ok_user();
+    let url = api.url();
+
+    let with_env = fake.devkit_here_with_env(&["auth", "github"], &[
+        (API_ENV, &url),
+        ("GH_TOKEN", "tok-env"),
+    ]);
+    let output = text(&with_env);
+    assert_eq!(
+        last_user_auth(&api).as_deref(),
+        Some("Bearer tok-env"),
+        "GH_TOKEN must win over the stored token: {output}"
+    );
+    assert!(
+        String::from_utf8_lossy(&with_env.stdout).contains("GH_TOKEN"),
+        "stdout must say the token came from GH_TOKEN: {output}"
+    );
+
+    let stored_out = fake.devkit_here_with_env(&["auth", "github"], &[(API_ENV, &url)]);
+    let output = text(&stored_out);
+    assert_eq!(
+        last_user_auth(&api).as_deref(),
+        Some("Bearer tok-stored"),
+        "the stored token must win over gh: {output}"
+    );
+
+    let gh_only = ghfake::Fake::without_pr("");
+    gh_only.gh_is_logged_in("tok-gh");
+    let gh_out = gh_only.devkit_here_with_env(&["auth", "github"], &[(API_ENV, &url)]);
+    let output = text(&gh_out);
+    assert_eq!(
+        last_user_auth(&api).as_deref(),
+        Some("Bearer tok-gh"),
+        "with no stored token, gh's token must be used: {output}"
+    );
+    assert!(
+        String::from_utf8_lossy(&gh_out.stdout).contains("gh auth token"),
+        "stdout must say the token came from gh auth token: {output}"
+    );
+}
+
+#[test]
+fn a_stored_token_stays_with_its_host_and_owner() {
+    let fake = ghfake::Fake::without_pr("");
+    fake.store_github_token("github.com", "other", "tok-other");
+    fake.store_github_token("ghe.acme.test", "o", "tok-ghe");
+    fake.gh_is_logged_in("tok-gh");
+    let api = ok_user();
+    let out = fake.devkit_here_with_env(&["auth", "github"], &[(API_ENV, &api.url())]);
+    let output = text(&out);
+
+    assert_eq!(
+        last_user_auth(&api).as_deref(),
+        Some("Bearer tok-gh"),
+        "tokens for another owner or host must not be sent to github.com/o: {output}"
+    );
+}
+
+#[test]
+fn gh_gets_the_stored_token_in_the_variable_it_reads() {
+    let fake = ghfake::Fake::new("", &ghfake::Pr {
+        number: 1,
+        state: "OPEN",
+        is_draft: true,
+        author: "someone-else",
+    });
+    fake.store_github_token("github.com", "o", "tok-stored");
+    let pr = serde_json::json!({
+        "number": 1, "state": "open", "merged_at": null,
+        "html_url": "https://github.com/o/r/pull/1", "title": "fix it", "body": "",
+        "head": { "ref": "lev/eng-1-fix", "sha": fake.head(), "repo": { "owner": { "login": "o" } } },
+        "draft": true, "user": { "login": "someone-else" }
+    });
+    let api = stub::serve(vec![
+        Route::new(
+            "POST",
+            "/graphql",
+            403,
+            r#"{"message":"GitHub GraphQL is not available"}"#,
+        ),
+        Route::new("GET", "/repos/o/r/pulls?", 200, &format!("[{pr}]")),
+        Route::new("GET", "/repos/o/r/pulls/1", 200, &pr.to_string()),
+    ]);
+    let out = fake.issue_with_env(&["pr", "ready", "--no-push"], &[(API_ENV, &api.url())]);
+    let output = text(&out);
+
+    let gh_env = fake.gh_env();
+    let line = gh_env
+        .lines()
+        .find(|l| l.starts_with("pr ready"))
+        .unwrap_or("");
+    let fields: Vec<&str> = line.split('\t').collect();
+    assert!(
+        fields.contains(&"GH_TOKEN=tok-stored") && fields.contains(&"GH_ENTERPRISE_TOKEN=-"),
+        "gh must get the stored token in GH_TOKEN: {gh_env}\n{output}"
+    );
+}
+
+#[test]
+fn gh_keeps_its_environment_without_a_stored_token() {
+    let fake = ghfake::Fake::new(REQUIRE_REVIEWER, &ghfake::Pr {
+        number: 1,
+        state: "OPEN",
+        is_draft: true,
+        author: "someone-else",
+    });
+    let out = fake.issue(&["pr", "ready", "--no-push", "--to", "lev"]);
+    let gh_env = fake.gh_env();
+
+    assert!(!gh_env.is_empty(), "gh must run: {}", text(&out));
+    for line in gh_env.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert!(
+            fields.contains(&"GH_TOKEN=-") && fields.contains(&"GH_ENTERPRISE_TOKEN=-"),
+            "gh must keep an unset environment without a stored token: {gh_env}"
+        );
+    }
+}
+
+#[test]
+fn a_denied_stored_token_is_named() {
+    let fake = ghfake::Fake::without_pr("");
+    fake.store_github_token("github.com", "o", "tok-stored");
+    let api = user_answers(
+        403,
+        r#"{"message":"Resource not accessible by personal access token"}"#,
+    );
+    let out = fake.devkit_here_with_env(&["auth", "github"], &[(API_ENV, &api.url())]);
+    let output = text(&out);
+
+    assert!(
+        output.contains("github.com/o"),
+        "the denied token's host and owner must be named: {output}"
+    );
+    assert!(
+        !output.contains("tok-stored"),
+        "the denied token must not be printed: {output}"
+    );
+}
+
+#[test]
+fn issues_and_pull_requests_each_carry_their_owners_token() {
+    let fake = ghfake::Fake::with_origin_and(ACME_APP, "git@github.com:acme/app.git");
+    store_owner_tokens(&fake, "github.com", &[
+        ("acme", "tok-acme"),
+        ("track", "tok-track"),
+    ]);
+    fake.gh_is_logged_in("tok-gh");
+    let pr = pr_payload(fake.head(), "github.com", "acme", "app");
+    let api = stub::serve(vec![
+        Route::new("POST", "/graphql", 403, GRAPHQL_REFUSED),
+        Route::new("GET", "/repos/acme/app/pulls?", 200, &format!("[{pr}]")),
+        Route::new("GET", "/repos/acme/app/pulls/1", 200, &pr),
+        Route::new(
+            "GET",
+            "/repos/track/issues/issues/65",
+            200,
+            &issue_body("Todo"),
+        ),
+        Route::new(
+            "PATCH",
+            "/repos/track/issues/issues/65",
+            200,
+            &issue_body("In progress"),
+        ),
+        Route::new(
+            "GET",
+            "/repos/track/issues/planning-statuses",
+            200,
+            PLANNING_STATUSES,
+        ),
+    ]);
+    let started = fake.issue_with_env(&["event", "start", "65"], &[(API_ENV, &api.url())]);
+    let ready = fake.issue_with_env(&["pr", "ready", "--no-push"], &[(API_ENV, &api.url())]);
+    let output = format!("{}{}", text(&started), text(&ready));
+
+    let requests = api.requests();
+    let acme: Vec<_> = requests
+        .iter()
+        .filter(|r| r.path.starts_with("/repos/acme/"))
+        .collect();
+    let track: Vec<_> = requests
+        .iter()
+        .filter(|r| r.path.starts_with("/repos/track/"))
+        .collect();
+    assert!(!acme.is_empty() && !track.is_empty(), "{output}");
+    for r in &acme {
+        assert_eq!(
+            r.header("Authorization"),
+            Some("Bearer tok-acme"),
+            "{} {output}",
+            r.path
+        );
+    }
+    for r in &track {
+        assert_eq!(
+            r.header("Authorization"),
+            Some("Bearer tok-track"),
+            "{} {output}",
+            r.path
+        );
+    }
+    for r in &requests {
+        if r.method == "POST" && r.path.starts_with("/graphql") {
+            if r.body.contains("acme") {
+                assert_eq!(
+                    r.header("Authorization"),
+                    Some("Bearer tok-acme"),
+                    "{output}"
+                );
+            } else if r.body.contains("track") {
+                assert_eq!(
+                    r.header("Authorization"),
+                    Some("Bearer tok-track"),
+                    "{output}"
+                );
+            }
+        }
+        assert!(
+            !r.header("Authorization")
+                .unwrap_or_default()
+                .contains("tok-gh"),
+            "{} must not carry gh's token: {output}",
+            r.path
+        );
+    }
+
+    let gh_env = fake.gh_env();
+    let line = gh_env
+        .lines()
+        .find(|l| l.starts_with("pr ready"))
+        .unwrap_or("");
+    assert!(
+        line.split('\t').any(|field| field == "GH_TOKEN=tok-acme"),
+        "gh must get the acme token: {gh_env}\n{output}"
+    );
+}
+
+#[test]
+fn auth_github_reports_each_owners_identity() {
+    let fake = ghfake::Fake::with_origin_and(ACME_APP, "git@github.com:acme/app.git");
+    store_owner_tokens(&fake, "github.com", &[
+        ("acme", "tok-acme"),
+        ("track", "tok-track"),
+    ]);
+    fake.gh_is_logged_in("tok-gh");
+    let api = ok_user();
+    let out = fake.devkit_here_with_env(&["auth", "github"], &[(API_ENV, &api.url())]);
+    let output = text(&out);
+
+    assert!(
+        out.status.success(),
+        "both stored tokens must verify: {output}"
+    );
+    let users: Vec<_> = api
+        .requests()
+        .into_iter()
+        .filter(|r| r.path.starts_with("/user"))
+        .collect();
+    assert_eq!(users.len(), 2, "one /user check per owner: {output}");
+    for token in ["tok-acme", "tok-track"] {
+        let want = format!("Bearer {token}");
+        assert!(
+            users
+                .iter()
+                .any(|r| r.header("Authorization") == Some(want.as_str())),
+            "{token} must be checked against /user: {output}"
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("github.com/acme") && stdout.contains("github.com/track"),
+        "stdout must name each owner's host and owner: {output}"
+    );
+    assert!(
+        !output.contains("tok-acme") && !output.contains("tok-track"),
+        "no stored token may be printed: {output}"
+    );
+}
+
+#[test]
+fn gh_reads_an_enterprise_token_for_an_enterprise_host() {
+    let fake = ghfake::Fake::with_origin_and(
+        "\n[forge]\nkind = \"github\"\nhost = \"ghe.acme.test\"\nrepo = \"o/r\"\n\n[github]\nissues_repo = \"o/r\"\n",
+        "git@ghe.acme.test:o/r.git",
+    );
+    fake.store_github_token("ghe.acme.test", "o", "tok-ghe");
+    let pr = pr_payload(fake.head(), "ghe.acme.test", "o", "r");
+    let api = stub::serve(vec![
+        Route::new("POST", "/graphql", 403, GRAPHQL_REFUSED),
+        Route::new("GET", "/repos/o/r/pulls?", 200, &format!("[{pr}]")),
+        Route::new("GET", "/repos/o/r/pulls/1", 200, &pr),
+    ]);
+    let out = fake.issue_with_env(&["pr", "ready", "--no-push"], &[(API_ENV, &api.url())]);
+    let output = text(&out);
+
+    let gh_env = fake.gh_env();
+    let line = gh_env
+        .lines()
+        .find(|l| l.starts_with("pr ready"))
+        .unwrap_or("");
+    let fields: Vec<&str> = line.split('\t').collect();
+    assert!(
+        fields.contains(&"GH_ENTERPRISE_TOKEN=tok-ghe") && fields.contains(&"GH_TOKEN=-"),
+        "gh must get the enterprise token in GH_ENTERPRISE_TOKEN: {gh_env}\n{output}"
+    );
+}
+
+#[test]
+fn gh_denying_the_stored_token_names_it() {
+    let fake = ghfake::Fake::new("", &ghfake::Pr {
+        number: 1,
+        state: "OPEN",
+        is_draft: true,
+        author: "someone-else",
+    });
+    fake.store_github_token("github.com", "o", "tok-stored");
+    fake.fail_graphql(
+        "GraphQL: Resource not accessible by personal access token (markPullRequestReadyForReview)",
+    );
+    let pr = pr_payload(fake.head(), "github.com", "o", "r");
+    let api = stub::serve(vec![
+        Route::new("POST", "/graphql", 403, GRAPHQL_REFUSED),
+        Route::new("GET", "/repos/o/r/pulls?", 200, &format!("[{pr}]")),
+        Route::new("GET", "/repos/o/r/pulls/1", 200, &pr),
+    ]);
+    let out = fake.issue_with_env(&["pr", "ready", "--no-push"], &[(API_ENV, &api.url())]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert!(
+        !out.status.success(),
+        "a denied token must fail the ready: {}",
+        text(&out)
+    );
+    assert!(
+        stderr.contains("github.com/o"),
+        "the denied token's host and owner must be named: {stderr}"
+    );
+    assert!(
+        !stderr.contains("tok-stored"),
+        "the denied token must not be printed: {stderr}"
+    );
+}
+
+fn store_owner_tokens(fake: &ghfake::Fake, host: &str, tokens: &[(&str, &str)]) {
+    let path = fake.secrets_file();
+    std::fs::create_dir_all(path.parent().expect("secrets dir")).expect("create secrets dir");
+    let lines: Vec<String> = tokens
+        .iter()
+        .map(|(owner, token)| format!("{owner} = \"{token}\""))
+        .collect();
+    std::fs::write(
+        &path,
+        format!("[github_tokens.\"{host}\"]\n{}\n", lines.join("\n")),
+    )
+    .expect("write secrets file");
+}
+
+fn pr_payload(head: &str, host: &str, owner: &str, repo: &str) -> String {
+    serde_json::json!({
+        "number": 1, "state": "open", "merged_at": null,
+        "html_url": format!("https://{host}/{owner}/{repo}/pull/1"),
+        "title": "fix it", "body": "",
+        "head": { "ref": "lev/eng-1-fix", "sha": head, "repo": { "owner": { "login": owner } } },
+        "draft": true, "user": { "login": "someone-else" }
+    })
+    .to_string()
+}
+
+fn issue_body(status: &str) -> String {
+    serde_json::json!({
+        "number": 65,
+        "title": "An issue",
+        "state": "open",
+        "state_reason": null,
+        "status": { "id": 4, "name": status, "category": "started" },
+    })
+    .to_string()
+}
+
+fn user_answers(status: u16, body: &str) -> Stub {
+    stub::serve(vec![Route::new("GET", "/user", status, body)])
+}
+
+fn ok_user() -> Stub {
+    user_answers(200, r#"{"login":"me"}"#)
+}
+
+fn last_user_auth(api: &Stub) -> Option<String> {
+    api.requests()
+        .iter()
+        .rev()
+        .find(|r| r.path.starts_with("/user"))
+        .and_then(|r| r.header("Authorization"))
+        .map(str::to_string)
+}
+
+fn stored(fake: &ghfake::Fake, host: &str, owner: &str) -> Option<String> {
+    let text = std::fs::read_to_string(fake.secrets_file()).ok()?;
+    let table: toml::Table = toml::from_str(&text).expect("the secrets file is TOML");
+    table
+        .get("github_tokens")?
+        .get(host)?
+        .get(owner)?
+        .as_str()
+        .map(str::to_string)
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn run_with_stdin(fake: &ghfake::Fake, args: &[&str], env: &[(&str, &str)], stdin: &str) -> Output {
+    let mut child = fake
+        .devkit_cmd()
+        .current_dir(fake.project())
+        .args(args)
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn devkit");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(stdin.as_bytes())
+        .expect("write stdin");
+    child.wait_with_output().expect("wait for devkit")
+}

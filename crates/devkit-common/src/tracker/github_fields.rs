@@ -26,7 +26,7 @@ use super::{
 use crate::{
     fields::{Current, Resolved, Value, stale_hint},
     forge::{Repo, rest::encode},
-    github::{Api, Method, TokenSource, refused},
+    github::{Api, Method, TokenSource, by_token, refused},
 };
 
 /// The id an issue's membership of `[github] project` reads as.
@@ -86,19 +86,7 @@ pub fn read_query(
         .iter()
         .map(|n| format!("\n    ref{n}: issue(number: {n}) {{ id }}"))
         .collect();
-    let foreign: String = foreign
-        .iter()
-        .filter_map(|key| super::github::parse_ticket_key(key))
-        .enumerate()
-        .filter_map(|(i, (repo, n))| {
-            let (o, r) = repo.split_once('/')?;
-            Some(format!(
-                "\n  xref{i}: repository(owner: {o}, name: {r}) {{ issue(number: {n}) {{ id number repository {{ nameWithOwner }} }} }}",
-                o = Json::from(o),
-                r = Json::from(r),
-            ))
-        })
-        .collect();
+    let foreign = xref_aliases(&foreign);
     let board = match (on_project, project) {
         (true, Some(p)) => format!(
             "\n  repositoryOwner(login: {po}) {{ ... on ProjectV2Owner {{ projectV2(number: {n}) {{ id }} }} }}",
@@ -113,6 +101,28 @@ pub fn read_query(
         n = Json::from(name),
         fields = issue.join(" "),
     )
+}
+
+/// One query reading the node ids of the issues in `refs`, each named by its
+/// ticket key in another repository.
+pub fn foreign_refs_query(refs: &[&String]) -> String {
+    format!("query {{{} }}", xref_aliases(refs))
+}
+
+/// The aliased lookups of the ticket keys in `keys`, one `xref` alias each.
+fn xref_aliases(keys: &[&String]) -> String {
+    keys.iter()
+        .filter_map(|key| super::github::parse_ticket_key(key))
+        .enumerate()
+        .filter_map(|(i, (repo, n))| {
+            let (o, r) = repo.split_once('/')?;
+            Some(format!(
+                "\n  xref{i}: repository(owner: {o}, name: {r}) {{ issue(number: {n}) {{ id number repository {{ nameWithOwner }} }} }}",
+                o = Json::from(o),
+                r = Json::from(r),
+            ))
+        })
+        .collect()
 }
 
 /// What [`read_query`] read.
@@ -166,6 +176,20 @@ fn issue_ref(v: &Json, slug: &str) -> Option<String> {
     }
 }
 
+/// The node id of each ticket key a [`foreign_refs_query`] response names.
+pub fn parse_foreign_refs(resp: &Json, slug: &str) -> BTreeMap<String, String> {
+    resp.pointer("/data")
+        .and_then(Json::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| k.starts_with("xref"))
+        .filter_map(|(_, v)| {
+            let issue = &v["issue"];
+            Some((issue_ref(issue, slug)?, issue["id"].as_str()?.to_string()))
+        })
+        .collect()
+}
+
 /// The [`IssueFields`] of an issue in `slug`, from a [`read_query`] response.
 pub fn parse_read(resp: &Json, slug: &str) -> Result<IssueFields> {
     let issue = resp
@@ -214,17 +238,7 @@ pub fn parse_read(resp: &Json, slug: &str) -> Result<IssueFields> {
             let n: u64 = k.strip_prefix("ref")?.parse().ok()?;
             Some((n.to_string(), v["id"].as_str()?.to_string()))
         });
-    let foreign = resp
-        .pointer("/data")
-        .and_then(Json::as_object)
-        .into_iter()
-        .flatten()
-        .filter(|(k, _)| k.starts_with("xref"))
-        .filter_map(|(_, v)| {
-            let issue = &v["issue"];
-            Some((issue_ref(issue, slug)?, issue["id"].as_str()?.to_string()))
-        });
-    let refs = local.chain(foreign).collect();
+    let refs = local.chain(parse_foreign_refs(resp, slug)).collect();
     Ok(IssueFields {
         issue_id: issue["id"]
             .as_str()
@@ -441,10 +455,11 @@ pub(super) fn check_mutation(resp: &Json, source: TokenSource) -> Result<()> {
         return Err(e);
     }
     match resp["errors"].as_array().and_then(|e| e.first()) {
-        Some(e) => bail!(
-            "GitHub refused the write: {}",
-            e["message"].as_str().unwrap_or("unknown error")
-        ),
+        Some(e) => Err(crate::github::graphql_failure(
+            e,
+            "GitHub refused the write",
+            source,
+        )),
         None => Ok(()),
     }
 }
@@ -515,14 +530,13 @@ pub struct GithubFieldWriter {
 
 impl GithubFieldWriter {
     pub fn new(repo: Repo, project: Option<ProjectRef>) -> Self {
-        let api = Api::new(&repo.host);
+        let api = Api::for_repo(&repo);
         GithubFieldWriter { repo, api, project }
     }
 
-    fn query(&self, query: &str) -> Result<Json> {
-        let source = self.api.token_source();
-        let resp = self
-            .api
+    fn query(&self, api: &Api, query: &str) -> Result<Json> {
+        let source = api.token_source();
+        let resp = api
             .graphql_or_gh(query, Api::graphql_value)
             .map_err(|e| with_scope_remedy(e, source))?;
         super::github_status::check(&resp, source)?;
@@ -556,14 +570,30 @@ impl GithubFieldWriter {
                 refs.extend(values.iter().map(Value::name));
             }
         }
-        let resp = self.query(&read_query(
-            &self.repo.slug,
-            number,
-            decls,
-            self.project.as_ref(),
-            &refs,
-        ))?;
-        parse_read(&resp, &self.repo.slug)
+        let api_for_ref = |key: &String| match super::github::parse_ticket_key(key) {
+            Some((slug, _)) => Api::for_repo(&Repo {
+                host: self.repo.host.clone(),
+                slug: slug.to_string(),
+            }),
+            None => Api::for_repo(&self.repo),
+        };
+        let (same, other): (Vec<&String>, Vec<&String>) = refs
+            .iter()
+            .partition(|r| r.parse::<u64>().is_ok() || api_for_ref(r).same_token(&self.api));
+        let same: BTreeSet<String> = same.into_iter().cloned().collect();
+        let resp = self.query(
+            &self.api,
+            &read_query(&self.repo.slug, number, decls, self.project.as_ref(), &same),
+        )?;
+        let mut fields = parse_read(&resp, &self.repo.slug)?;
+        for (api, positions) in by_token(other.iter().map(|key| api_for_ref(key))) {
+            let group: Vec<&String> = positions.iter().map(|&i| other[i]).collect();
+            let resp = self.query(&api, &foreign_refs_query(&group))?;
+            fields
+                .refs
+                .extend(parse_foreign_refs(&resp, &self.repo.slug));
+        }
+        Ok(fields)
     }
 
     /// Write every field in `resolved` and every `--none` clear onto issue
@@ -1086,6 +1116,31 @@ where = { project_field = "PVTF_e", name = "Estimate" }
         .ticket
         .fields
         .github
+    }
+
+    #[test]
+    fn foreign_refs_query_names_each_ticket_repository_and_no_other() {
+        let app = "acme/app#7".to_string();
+        let lib = "acme/lib#8".to_string();
+        let q = foreign_refs_query(&[&app, &lib]);
+        assert!(q.contains("repository(owner: \"acme\", name: \"app\") { issue(number: 7)"));
+        assert!(q.contains("repository(owner: \"acme\", name: \"lib\") { issue(number: 8)"));
+        assert_eq!(q.matches("repository(owner:").count(), 2);
+    }
+
+    #[test]
+    fn parse_foreign_refs_maps_each_ticket_key_to_its_node_id() {
+        let resp = json!({"data": {
+            "xref0": {"issue": {"id": "I_7", "number": 7, "repository": {"nameWithOwner": "acme/app"}}},
+            "xref1": {"issue": {"id": "I_8", "number": 8, "repository": {"nameWithOwner": "acme/lib"}}}
+        }});
+        assert_eq!(
+            parse_foreign_refs(&resp, "o/r"),
+            BTreeMap::from([
+                ("acme/app#7".to_string(), "I_7".to_string()),
+                ("acme/lib#8".to_string(), "I_8".to_string()),
+            ])
+        );
     }
 
     #[test]

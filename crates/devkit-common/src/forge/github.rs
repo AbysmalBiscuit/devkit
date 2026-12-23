@@ -22,10 +22,12 @@ use super::{
 use crate::{
     cmd::{gh_capture, gh_json_in},
     forge::rest::encode,
-    github::{Api, Method, each, graphql_refused, unless_off},
+    github::{Api, Method, by_token, each, graphql_refused, unless_off},
 };
 
 pub struct GithubForge {
+    /// For the identity check. A request about a repository builds its own with
+    /// [`Api::for_repo`].
     api: Api,
 }
 
@@ -36,8 +38,11 @@ impl GithubForge {
         }
     }
 
-    pub fn api(&self) -> &Api {
-        &self.api
+    /// This forge, checking its identity with the token for `repo`.
+    pub fn serving(self, repo: &Repo) -> GithubForge {
+        GithubForge {
+            api: Api::for_repo(repo),
+        }
     }
 }
 
@@ -698,21 +703,19 @@ impl GithubForge {
         Ok(HeadLookup::of(found.into_iter().map(Into::into).collect()))
     }
 
-    fn rest_found(&self, path: &str) -> Result<Value> {
-        self.api
-            .rest(Method::GET, path, None)?
-            .with_context(|| format!("GitHub returned 404 for {path}"))
-    }
-
     /// Every PR whose head is `branch` in `repo` itself. REST qualifies a head
     /// by its owner, so a fork's branch is not found here.
     fn rest_prs_by_head(&self, repo: &Repo, branch: &str) -> Result<HeadLookup> {
         let (owner, _) = repo.slug.split_once('/').unwrap_or((&repo.slug, ""));
-        let v = self.rest_found(&format!(
-            "/repos/{}/pulls?head={}&state=all&per_page=100",
-            repo.slug,
-            encode(&format!("{owner}:{branch}"))
-        ))?;
+        let api = Api::for_repo(repo);
+        let v = rest_found(
+            &api,
+            &format!(
+                "/repos/{}/pulls?head={}&state=all&per_page=100",
+                repo.slug,
+                encode(&format!("{owner}:{branch}"))
+            ),
+        )?;
         let found = v
             .as_array()
             .context("a PR list that is not an array")?
@@ -736,8 +739,7 @@ impl GithubForge {
                 repo.slug
             );
         }
-        let created = self
-            .api
+        let created = Api::for_repo(repo)
             .pr_write(
                 Method::POST,
                 &format!("/repos/{}/pulls", repo.slug),
@@ -755,11 +757,22 @@ impl GithubForge {
             .url)
     }
 
-    fn graphql_or_gh(&self, query: &str) -> Result<Value> {
-        self.api
-            .graphql(query)
-            .or_else(|_| self.api.gh_graphql(query))
+    fn prs_of(&self, api: &Api, targets: &[(Repo, u64)]) -> Result<Vec<PrLookup>> {
+        match api.graphql_or_gh(&prs_by_number_query(targets), Api::graphql_partial) {
+            Ok(v) => Ok(parse_prs_by_number(&v, targets)),
+            Err(e) if graphql_refused(&e) => Ok(each(targets, |(repo, n)| self.pr(repo, *n))),
+            Err(e) => Err(e),
+        }
     }
+}
+
+fn rest_found(api: &Api, path: &str) -> Result<Value> {
+    api.rest(Method::GET, path, None)?
+        .with_context(|| format!("GitHub returned 404 for {path}"))
+}
+
+fn graphql_or_gh(api: &Api, query: &str) -> Result<Value> {
+    api.graphql(query).or_else(|_| api.gh_graphql(query))
 }
 
 impl Forge for GithubForge {
@@ -777,8 +790,7 @@ impl Forge for GithubForge {
 
     /// The viewer over REST, through `gh` when no token resolves.
     fn check(&self) -> Result<String> {
-        let user = self
-            .rest_found("/user")
+        let user = rest_found(&self.api, "/user")
             .with_context(|| format!("no GitHub access ({})", self.api.token_hint()))?;
         let login = login(&user).context("no viewer login in GitHub response")?;
         Ok(format!("github: {login} ({})", self.api.host()))
@@ -789,8 +801,7 @@ impl Forge for GithubForge {
     }
 
     fn pr(&self, repo: &Repo, n: u64) -> Result<Option<PrBrief>> {
-        let body = self
-            .api
+        let body = Api::for_repo(repo)
             .rest(
                 Method::GET,
                 &format!("/repos/{}/pulls/{n}", repo.slug),
@@ -800,20 +811,35 @@ impl Forge for GithubForge {
         brief_of_response(body, n, &repo.slug)
     }
 
-    /// One GraphQL round trip, directly when a token resolves and through
-    /// `gh` when not; one REST read per PR where GitHub refuses GraphQL.
+    /// One GraphQL round trip for each token the targets need.
     fn prs(&self, targets: &[(Repo, u64)]) -> Result<Vec<PrLookup>> {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        match self
-            .api
-            .graphql_or_gh(&prs_by_number_query(targets), Api::graphql_partial)
-        {
-            Ok(v) => Ok(parse_prs_by_number(&v, targets)),
-            Err(e) if graphql_refused(&e) => Ok(each(targets, |(repo, n)| self.pr(repo, *n))),
-            Err(e) => Err(e),
+        let groups = by_token(targets.iter().map(|(repo, _)| Api::for_repo(repo)));
+        if let [(api, _)] = groups.as_slice() {
+            return self.prs_of(api, targets);
         }
+        let mut lookups: Vec<Option<PrLookup>> = targets.iter().map(|_| None).collect();
+        for (api, positions) in &groups {
+            let group: Vec<(Repo, u64)> = positions.iter().map(|&i| targets[i].clone()).collect();
+            match self.prs_of(api, &group) {
+                Ok(found) => {
+                    for (&i, lookup) in positions.iter().zip(found) {
+                        lookups[i] = Some(lookup);
+                    }
+                }
+                Err(e) => {
+                    for &i in positions {
+                        lookups[i] = Some(Err(anyhow::anyhow!("{e:#}")));
+                    }
+                }
+            }
+        }
+        Ok(lookups
+            .into_iter()
+            .map(|lookup| lookup.unwrap_or_else(|| Err(anyhow::anyhow!("no answer for the PR"))))
+            .collect())
     }
 
     /// GraphQL once: directly when a token resolves, else through
@@ -822,15 +848,15 @@ impl Forge for GithubForge {
     /// reported as it is, since a definite "no PR" from REST would be read as
     /// an answer to the question GraphQL could not answer.
     fn pr_by_head(&self, repo: &Repo, branch: &str) -> HeadLookup {
-        let attempt = match self.api.token() {
+        let api = Api::for_repo(repo);
+        let attempt = match api.token() {
             Some(_) => {
                 let (owner, name) = owner_name(&repo.slug);
                 let query = format!(
                     "query {{ repository(owner: {owner}, name: {name}) {{ {} }} }}",
                     head_connection(branch)
                 );
-                self.api
-                    .graphql(&query)
+                api.graphql(&query)
                     .map(|v| parse_connection(&v["data"]["repository"]["pullRequests"]))
             }
             None => self.gh_prs_by_head(repo, branch),
@@ -851,10 +877,8 @@ impl Forge for GithubForge {
         if branches.is_empty() {
             return HashMap::new();
         }
-        let refused = match self
-            .api
-            .graphql_or_gh(&heads_query(&repo.slug, branches), Api::graphql)
-        {
+        let api = Api::for_repo(repo);
+        let refused = match api.graphql_or_gh(&heads_query(&repo.slug, branches), Api::graphql) {
             Ok(v) => return parse_heads(&v, branches),
             Err(e) if graphql_refused(&e) => format!("{e:#}"),
             Err(e) => {
@@ -909,7 +933,10 @@ impl Forge for GithubForge {
     }
 
     fn pr_body(&self, repo: &Repo, n: u64) -> Result<String> {
-        let pr = self.rest_found(&format!("/repos/{}/pulls/{n}", repo.slug))?;
+        let pr = rest_found(
+            &Api::for_repo(repo),
+            &format!("/repos/{}/pulls/{n}", repo.slug),
+        )?;
         Ok(pr["body"].as_str().unwrap_or_default().to_string())
     }
 
@@ -917,6 +944,7 @@ impl Forge for GithubForge {
     /// files to upload: only `gh pr edit` uploads them. The REST edit is an
     /// [`Api::pr_write`].
     fn edit(&self, repo: &Repo, n: u64, edit: &PrEdit<'_>, cwd: &Path) -> Result<()> {
+        let api = Api::for_repo(repo);
         if edit.attachments.is_empty() {
             let mut fields = serde_json::Map::new();
             if let Some(title) = edit.title {
@@ -925,13 +953,12 @@ impl Forge for GithubForge {
             if let Some(body) = edit.body {
                 fields.insert("body".into(), body.into());
             }
-            self.api
-                .pr_write(
-                    Method::PATCH,
-                    &format!("/repos/{}/pulls/{n}", repo.slug),
-                    Some(&Value::Object(fields)),
-                )?
-                .with_context(|| format!("PR #{n} not found in {}", repo.slug))?;
+            api.pr_write(
+                Method::PATCH,
+                &format!("/repos/{}/pulls/{n}", repo.slug),
+                Some(&Value::Object(fields)),
+            )?
+            .with_context(|| format!("PR #{n} not found in {}", repo.slug))?;
             return Ok(());
         }
         let number = n.to_string();
@@ -956,7 +983,7 @@ impl Forge for GithubForge {
     }
 
     fn add_reviewers(&self, repo: &Repo, n: u64, logins: &[String]) -> Result<()> {
-        self.api
+        Api::for_repo(repo)
             .pr_write(
                 Method::POST,
                 &format!("/repos/{}/pulls/{n}/requested_reviewers", repo.slug),
@@ -968,14 +995,17 @@ impl Forge for GithubForge {
     }
 
     fn reviewers(&self, repo: &Repo, n: u64) -> Result<Reviewers> {
+        let api = Api::for_repo(repo);
         let pulls = format!("/repos/{}/pulls/{n}", repo.slug);
         Ok(Reviewers {
-            requested: parse_requested_reviewers(
-                &self.rest_found(&format!("{pulls}/requested_reviewers"))?,
-            ),
-            submitted: parse_submitted_reviewers(
-                &self.rest_found(&format!("{pulls}/reviews?per_page=100"))?,
-            ),
+            requested: parse_requested_reviewers(&rest_found(
+                &api,
+                &format!("{pulls}/requested_reviewers"),
+            )?),
+            submitted: parse_submitted_reviewers(&rest_found(
+                &api,
+                &format!("{pulls}/reviews?per_page=100"),
+            )?),
         })
     }
 
@@ -1007,7 +1037,11 @@ impl Forge for GithubForge {
         page_size: u32,
         cursor: Option<&str>,
     ) -> Result<OpenPrPage> {
-        let v = self.graphql_or_gh(&open_prs_query(&repo.slug, section, page_size, cursor))?;
+        let api = Api::for_repo(repo);
+        let v = graphql_or_gh(
+            &api,
+            &open_prs_query(&repo.slug, section, page_size, cursor),
+        )?;
         parse_open_prs_page(&v)
     }
 
@@ -1015,7 +1049,7 @@ impl Forge for GithubForge {
     /// `gh pr list --search`. Where GitHub refuses GraphQL, the REST search
     /// and one PR read per result.
     fn timeline(&self, repo: &Repo, role: Role, max: usize) -> Result<Vec<PrTimeline>> {
-        let attempt = match self.api.token() {
+        let attempt = match Api::for_repo(repo).token() {
             Some(_) => self.graphql_timeline(repo, role, max),
             None => unless_off(|| {
                 gh_json_in::<Vec<TimelineNode>>(
@@ -1046,10 +1080,11 @@ impl Forge for GithubForge {
 
 impl GithubForge {
     fn graphql_timeline(&self, repo: &Repo, role: Role, max: usize) -> Result<Vec<PrTimeline>> {
+        let api = Api::for_repo(repo);
         let mut out = Vec::new();
         let mut after: Option<String> = None;
         loop {
-            let v = self.api.graphql(&timeline_query(
+            let v = api.graphql(&timeline_query(
                 &repo.slug,
                 qualifier(role),
                 after.as_deref(),
@@ -1069,12 +1104,14 @@ impl GithubForge {
     /// counts, which search results do not carry.
     fn rest_timeline(&self, repo: &Repo, role: Role, max: usize) -> Result<Vec<PrTimeline>> {
         const PER_PAGE: usize = 100;
+        let api = Api::for_repo(repo);
         let q = encode(&format!("repo:{} is:pr {}", repo.slug, qualifier(role)));
         let mut numbers = Vec::new();
         for page in 1.. {
-            let v = self.rest_found(&format!(
-                "/search/issues?q={q}&per_page={PER_PAGE}&page={page}"
-            ))?;
+            let v = rest_found(
+                &api,
+                &format!("/search/issues?q={q}&per_page={PER_PAGE}&page={page}"),
+            )?;
             // A search GitHub cut short still answers 200, with fewer items.
             anyhow::ensure!(
                 v["incomplete_results"].as_bool() != Some(true),
@@ -1090,7 +1127,7 @@ impl GithubForge {
         }
         numbers.truncate(max);
         each(&numbers, |n| {
-            let v = self.rest_found(&format!("/repos/{}/pulls/{n}", repo.slug))?;
+            let v = rest_found(&api, &format!("/repos/{}/pulls/{n}", repo.slug))?;
             Ok(PrTimeline {
                 created_at: v["created_at"].as_str().map(String::from),
                 merged_at: v["merged_at"].as_str().map(String::from),

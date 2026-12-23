@@ -1740,14 +1740,14 @@ pub struct TrackerConfig {
     /// no config resolves: outside any devkit project, or when the config
     /// fails to load. Every `ticket`, `workspace` and `pr` command and the
     /// `ticket.status` MCP action read it. `github` authenticates through
-    /// `gh auth login`, `GH_TOKEN` or `GITHUB_TOKEN`; under it a bare
-    /// number is a PR, since issues and PRs share one numbering, and with
-    /// no resolvable `[github] issues_repo` the project runs with no
-    /// tracker. `none` declares no issue states, so a merged PR and a clean
-    /// tree finish a worktree. Detection that finds nothing is different:
-    /// it holds that verdict open, because `workspace end`
-    /// deletes branches. `devkit doctor`'s `tracker` row shows which tracker
-    /// resolved and why.
+    /// `GH_TOKEN` or `GITHUB_TOKEN`, a token `devkit auth github` stored, or
+    /// `gh auth login`. Under it a bare number is a PR, since issues and PRs
+    /// share one numbering, and with no resolvable `[github] issues_repo` the
+    /// project runs with no tracker. `none` declares no issue states, so a
+    /// merged PR and a clean tree finish a worktree. Detection that finds
+    /// nothing is different: it holds that verdict open, because `workspace
+    /// end` deletes branches. `devkit doctor`'s `tracker` row shows which
+    /// tracker resolved and why.
     pub kind: Option<TrackerKind>,
 }
 
