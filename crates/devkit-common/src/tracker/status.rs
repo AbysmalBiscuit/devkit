@@ -1,4 +1,5 @@
-//! Moving an issue's tracker status, as `[ticket.events]` configures.
+//! Closing a ticket, and moving its tracker status as `[ticket.events]`
+//! configures.
 //!
 //! Kept apart from the read-only [`Tracker`](super::Tracker): the triage
 //! facade and the MCP server hold trackers and never write to one.
