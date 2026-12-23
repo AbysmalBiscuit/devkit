@@ -122,17 +122,18 @@ pub fn status_verdict(
     local: LocalStatus,
     baseline: Option<&str>,
     current: &TicketStatus,
+    closed_as: Option<&str>,
     event: Option<&EventTransition>,
     tracker: TrackerKind,
 ) -> StatusVerdict {
-    let verdict = verdict_of(local, baseline, current, event, tracker);
+    let verdict = verdict_of(local, baseline, current, closed_as, event, tracker);
     let closes = local.closes(tracker);
     let closed = closes.map(|reason| status_name(&TicketStatus::Closed(reason)));
     let writes = match &verdict {
         Verdict::Write | Verdict::Conflict { .. } => {
             let reopen = match verdict {
                 Verdict::Conflict { .. } => Reopen::Always,
-                _ if event.is_some_and(|e| from_names(e, current)) => Reopen::Always,
+                _ if event.is_some_and(|e| from_names(e, current, closed_as)) => Reopen::Always,
                 _ => Reopen::WhenNamed,
             };
             StatusWrites {
@@ -155,16 +156,18 @@ pub fn status_verdict(
     StatusVerdict { verdict, writes }
 }
 
-/// Whether one of `event`'s `from` entries names the status `current` is in.
-fn from_names(event: &EventTransition, current: &TicketStatus) -> bool {
+/// Whether one of `event`'s `from` entries names the status `current` is in,
+/// or the tracker's name for its closed status.
+fn from_names(event: &EventTransition, current: &TicketStatus, closed_as: Option<&str>) -> bool {
     let name = status_name(current);
-    named_from(event).any(|f| same_status(f, &name))
+    named_from(event).any(|f| same_status(f, &name) || closed_as.is_some_and(|c| same_status(f, c)))
 }
 
 fn verdict_of(
     local: LocalStatus,
     baseline: Option<&str>,
     current: &TicketStatus,
+    closed_as: Option<&str>,
     event: Option<&EventTransition>,
     tracker: TrackerKind,
 ) -> Verdict {
@@ -189,7 +192,7 @@ fn verdict_of(
         };
     };
     let named: Vec<&str> = named_from(event).collect();
-    let in_from = from_names(event, current);
+    let in_from = from_names(event, current, closed_as);
     let unmoved = baseline.is_some_and(|b| same_status(b, &name));
     match (unmoved, in_from) {
         (_, true) => Verdict::Write,
@@ -258,6 +261,44 @@ mod tests {
 
     const LINEAR: TrackerKind = TrackerKind::Linear;
     const GITHUB: TrackerKind = TrackerKind::Github;
+
+    fn status_verdict(
+        local: LocalStatus,
+        baseline: Option<&str>,
+        current: &TicketStatus,
+        event: Option<&EventTransition>,
+        tracker: TrackerKind,
+    ) -> StatusVerdict {
+        super::status_verdict(local, baseline, current, None, event, tracker)
+    }
+
+    #[test]
+    fn a_from_naming_the_closed_status_reopens() {
+        let closed = TicketStatus::Closed(CloseReason::Completed);
+        let start = event(&["Done"], "Doing");
+        let baseline = Some("closed:completed");
+
+        let named = super::status_verdict(
+            LocalStatus::Start,
+            baseline,
+            &closed,
+            Some("Done"),
+            Some(&start),
+            GITHUB,
+        );
+        assert_eq!(named.verdict, Verdict::Write);
+        assert_eq!(named.writes.field, Some(FieldWrite::Set(Reopen::Always)));
+
+        let unnamed = super::status_verdict(
+            LocalStatus::Start,
+            baseline,
+            &closed,
+            None,
+            Some(&start),
+            GITHUB,
+        );
+        assert_eq!(unnamed.verdict, Verdict::NoMove);
+    }
 
     #[test]
     fn already_at_to_is_already() {

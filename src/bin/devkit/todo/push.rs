@@ -286,20 +286,26 @@ pub(crate) fn push_status(
             .with_context(unchanged)?,
         _ => false,
     };
-    let current = tracker
+    let ticket = tracker
         .tickets(std::slice::from_ref(key))
         .with_context(unchanged)?
         .into_iter()
         .find(|t| &t.key == key)
         .with_context(|| format!("{} has no ticket {key} it can read", tracker.kind()))
-        .with_context(unchanged)?
-        .status;
+        .with_context(unchanged)?;
+    let current = ticket.status;
     let baseline = todo
         .ticket
         .as_ref()
         .and_then(|t| t.synced_status.as_deref());
-    let StatusVerdict { verdict, writes } =
-        status_verdict(push.local, baseline, &current, transition, tracker.kind());
+    let StatusVerdict { verdict, writes } = status_verdict(
+        push.local,
+        baseline,
+        &current,
+        ticket.closed_as.as_deref(),
+        transition,
+        tracker.kind(),
+    );
     if let Verdict::Conflict { current, baseline } = &verdict {
         let values = format!(
             "tracker {current:?}, last synced {baseline:?}, local {}",

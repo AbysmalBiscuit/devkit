@@ -22,6 +22,9 @@ pub struct SyncedTicket {
     /// not map it. `None` where the tracker gives a name without a meaning,
     /// so an unmapped name is an error.
     pub unmapped: Option<MappedStatus>,
+    /// The tracker's own name for a closed ticket's status, such as `Done`.
+    /// `None` for an open ticket, and where closed tickets have no status name.
+    pub closed_as: Option<String>,
 }
 
 /// Whether `ticket` is closed, or in one of `closed_names`: a ticket no

@@ -40,6 +40,7 @@ fn ticket(key: &str, status: &str) -> SyncedTicket {
         blocked_by: Vec::new(),
         parent: None,
         unmapped: None,
+        closed_as: None,
     }
 }
 

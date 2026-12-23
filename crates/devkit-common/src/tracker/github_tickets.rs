@@ -235,6 +235,10 @@ pub fn parse_issue(v: &Value, slug: &str, board: Option<&Board>) -> Option<Synce
             None => own_status(v),
         }
     };
+    let closed_as = match (&status, board) {
+        (TicketStatus::Closed(_), None) => github_issue_status::read(v).map(|s| s.name),
+        _ => None,
+    };
     let mut blocked_by: Vec<String> = v
         .pointer("/blockedBy/nodes")
         .and_then(Value::as_array)
@@ -250,6 +254,7 @@ pub fn parse_issue(v: &Value, slug: &str, board: Option<&Board>) -> Option<Synce
         status,
         blocked_by,
         unmapped,
+        closed_as,
         parent: v
             .get("parent")
             .filter(|p| !p.is_null())
@@ -560,6 +565,12 @@ impl GithubTickets<'_> {
                 let (mut blocked_by, parent) = links?;
                 blocked_by.sort();
                 blocked_by.dedup();
+                let closed_as = match v["state"].as_str() {
+                    Some("closed") if !matches!(self.place, Some(StatusPlace::Project(_))) => {
+                        github_issue_status::read(v).map(|s| s.name)
+                    }
+                    _ => None,
+                };
                 let (status, unmapped) = match v["state"].as_str() {
                     Some("closed") => (
                         TicketStatus::Closed(close_reason(v["state_reason"].as_str())),
@@ -581,6 +592,7 @@ impl GithubTickets<'_> {
                     blocked_by,
                     parent,
                     unmapped,
+                    closed_as,
                 })
             })
             .collect()

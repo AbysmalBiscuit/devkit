@@ -358,7 +358,7 @@ fn a_plain_start_leaves_a_closed_issue_closed() {
 
 #[test]
 fn a_start_from_the_closed_status_reopens_it() {
-    let s = closed_at_done("from = [\"closed:completed\"]\n");
+    let s = closed_at_done("from = [\"Done\"]\n");
     let out = s.devkit(&["todo", "start", &ticket_id(&s)], &AGENT);
     assert!(out.status.success(), "{}", stderr(&out));
     let writes = patches(&s);
