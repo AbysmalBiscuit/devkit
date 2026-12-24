@@ -14,8 +14,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    CheckRun, CheckState, Checks, Forge, ForgeKind, HeadLookup, NewPr, OpenPr, OpenPrPage, PrBrief,
-    PrLocator, PrTimeline, Repo, Review, ReviewState, Reviewers, Role, Section, locate_on, remote,
+    CheckRun, CheckRuns, CheckState, Checks, Forge, ForgeKind, HeadLookup, NewPr, OpenPr,
+    OpenPrPage, PrBrief, PrLocator, PrTimeline, Repo, Review, ReviewState, Reviewers, Role,
+    Section, locate_on, remote,
     rest::{Method, Rest, encode},
 };
 
@@ -408,14 +409,16 @@ fn parse_checks(v: &Value) -> Option<Checks> {
     let statuses = v["statuses"].as_array().filter(|s| !s.is_empty())?;
     Some(Checks {
         overall: status_state(str_at(v, "/state")),
-        runs: statuses
-            .iter()
-            .map(|s| CheckRun {
-                name: str_at(s, "/context").to_string(),
-                state: status_state(str_at(s, "/status")),
-                started_at: opt_str(s, "/created_at"),
-            })
-            .collect(),
+        runs: CheckRuns::Read(
+            statuses
+                .iter()
+                .map(|s| CheckRun {
+                    name: str_at(s, "/context").to_string(),
+                    state: status_state(str_at(s, "/status")),
+                    started_at: opt_str(s, "/created_at"),
+                })
+                .collect(),
+        ),
     })
 }
 
@@ -828,8 +831,11 @@ mod tests {
         });
         let c = parse_checks(&v).unwrap();
         assert_eq!(c.overall, CheckState::Failed);
+        let CheckRuns::Read(runs) = &c.runs else {
+            panic!("the statuses are readable: {c:?}");
+        };
         let runs: Vec<(&str, CheckState)> =
-            c.runs.iter().map(|r| (r.name.as_str(), r.state)).collect();
+            runs.iter().map(|r| (r.name.as_str(), r.state)).collect();
         assert_eq!(runs, vec![
             ("ci/build", CheckState::Passed),
             ("ci/test", CheckState::Failed),

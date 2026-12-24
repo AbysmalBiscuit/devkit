@@ -151,25 +151,30 @@ impl Api {
     /// POST a raw GraphQL query. The response envelope is returned whole
     /// (`{ "data": ... }`); a non-empty `errors` array is an error.
     pub fn graphql(&self, query: &str) -> Result<Value> {
-        let v = self.graphql_value(query)?;
-        if let Some(errors) = v.get("errors").and_then(|e| e.as_array())
-            && !errors.is_empty()
-        {
-            return Err(graphql_failure(
-                &errors[0],
-                "GitHub GraphQL error",
-                self.token_source(),
-            ));
-        }
-        Ok(v)
+        self.graphql_accepting(query, |_| false)
     }
 
     /// A GraphQL response whose every error is a `NOT_FOUND` is a successful
     /// partial answer: an aliased batch reports one missing id that way while
     /// returning real data for the rest. Any other error class still fails.
     pub fn graphql_partial(&self, query: &str) -> Result<Value> {
+        self.graphql_accepting(query, accepts_partial)
+    }
+
+    /// [`Api::graphql`] for a caller that can use an answer with errors:
+    /// `accepts` sees the envelope of one that lists any, and says whether it
+    /// is usable. The envelope is returned with its errors.
+    pub fn graphql_accepting(
+        &self,
+        query: &str,
+        accepts: impl Fn(&Value) -> bool,
+    ) -> Result<Value> {
         let v = self.graphql_value(query)?;
-        if accepts_partial(&v) {
+        let has_errors = v
+            .get("errors")
+            .and_then(|e| e.as_array())
+            .is_some_and(|errors| !errors.is_empty());
+        if !has_errors || accepts(&v) {
             return Ok(v);
         }
         Err(graphql_failure(
@@ -219,6 +224,24 @@ impl Api {
                 ],
                 Some("."),
             )?)
+        })
+    }
+
+    /// [`Api::graphql_accepting`] through `gh`, which exits 1 on an answer that
+    /// lists errors but still prints it. An answer `accepts` turns down fails
+    /// as [`Api::gh_graphql`] does.
+    pub fn gh_graphql_accepting(
+        &self,
+        query: &str,
+        accepts: impl Fn(&Value) -> bool,
+    ) -> Result<Value> {
+        self.gh_graphql(query).or_else(|e| {
+            let printed = crate::cmd::failed_stdout(&e)
+                .and_then(|out| serde_json::from_str::<Value>(out).ok());
+            match printed {
+                Some(v) if accepts(&v) => Ok(v),
+                _ => Err(e),
+            }
         })
     }
 

@@ -15,9 +15,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
-    CheckRun, CheckState, Checks, Forge, ForgeKind, HeadLookup, NewPr, OpenPr, OpenPrPage, PrBrief,
-    PrEdit, PrLocator, PrLookup, PrTimeline, Repo, Review, ReviewDecision, ReviewState, Reviewers,
-    Role, Section, locate_on,
+    CheckRun, CheckRuns, CheckState, Checks, Forge, ForgeKind, HeadLookup, NewPr, OpenPr,
+    OpenPrPage, PrBrief, PrEdit, PrLocator, PrLookup, PrTimeline, Repo, Review, ReviewDecision,
+    ReviewState, Reviewers, Role, Section, locate_on,
 };
 use crate::{
     cmd::{gh_capture, gh_json_in},
@@ -451,7 +451,7 @@ struct ReqNode {
 #[serde(default)]
 struct Rollup {
     state: String,
-    contexts: Nodes<RollupContext>,
+    contexts: Option<Nodes<RollupContext>>,
 }
 
 /// One status-check entry under a commit's rollup. GitHub returns a union of
@@ -578,16 +578,20 @@ impl From<OpenPrNode> for OpenPr {
             author: n.author.login,
             checks: rollup.map(|r| Checks {
                 overall: status_state(&r.state),
-                runs: r
-                    .contexts
-                    .nodes
-                    .iter()
-                    .map(|c| CheckRun {
-                        name: c.name().to_string(),
-                        state: c.state(),
-                        started_at: c.started_at.clone(),
-                    })
-                    .collect(),
+                runs: match r.contexts {
+                    None => CheckRuns::Unreadable,
+                    Some(contexts) => CheckRuns::Read(
+                        contexts
+                            .nodes
+                            .iter()
+                            .map(|c| CheckRun {
+                                name: c.name().to_string(),
+                                state: c.state(),
+                                started_at: c.started_at.clone(),
+                            })
+                            .collect(),
+                    ),
+                },
             }),
             reviews: n
                 .reviews
@@ -617,8 +621,58 @@ pub fn open_pr_from_node(node: &Value) -> Result<OpenPr> {
         .into())
 }
 
-/// An open-PR search response as one page.
-fn parse_open_prs_page(v: &Value) -> Result<OpenPrPage> {
+/// The JSON pointer, under `data`, of the check runs `error` says GitHub
+/// refused. `None` for any other error, one on `contexts` itself included,
+/// since GitHub then answers the whole rollup with null.
+fn refused_contexts(error: &Value) -> Option<String> {
+    if error["type"] != "FORBIDDEN" {
+        return None;
+    }
+    let path = error["path"].as_array()?;
+    let at = path
+        .windows(2)
+        .position(|w| w[0] == "statusCheckRollup" && w[1] == "contexts")?;
+    if at + 2 >= path.len() {
+        return None;
+    }
+    let mut pointer = String::new();
+    for segment in &path[..=at + 1] {
+        pointer.push('/');
+        match segment {
+            Value::String(s) => pointer.push_str(s),
+            Value::Number(n) => pointer.push_str(&n.to_string()),
+            _ => return None,
+        }
+    }
+    Some(pointer)
+}
+
+/// Whether every error in `v` refuses only single check runs and the rest of
+/// the answer is present, so the page is usable.
+fn only_check_runs_refused(v: &Value) -> bool {
+    let Some(errors) = v["errors"].as_array().filter(|e| !e.is_empty()) else {
+        return false;
+    };
+    errors.iter().all(|e| {
+        refused_contexts(e).is_some_and(|p| v["data"].pointer(&p).is_some_and(|x| !x.is_null()))
+    })
+}
+
+/// An open-PR search response as one page. A refusal of one check run drops
+/// every run of its PR, whose checks then read as unreadable: the runs that
+/// are left would pass for all of them.
+fn parse_open_prs_page(mut v: Value) -> Result<OpenPrPage> {
+    let refused: Vec<String> = v["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(refused_contexts)
+        .collect();
+    for pointer in refused {
+        if let Some(slot) = v["data"].pointer_mut(&pointer) {
+            *slot = Value::Null;
+        }
+    }
     let search = &v["data"]["search"];
     let prs = search["nodes"]
         .as_array()
@@ -769,10 +823,6 @@ impl GithubForge {
 fn rest_found(api: &Api, path: &str) -> Result<Value> {
     api.rest(Method::GET, path, None)?
         .with_context(|| format!("GitHub returned 404 for {path}"))
-}
-
-fn graphql_or_gh(api: &Api, query: &str) -> Result<Value> {
-    api.graphql(query).or_else(|_| api.gh_graphql(query))
 }
 
 impl Forge for GithubForge {
@@ -1038,11 +1088,11 @@ impl Forge for GithubForge {
         cursor: Option<&str>,
     ) -> Result<OpenPrPage> {
         let api = Api::for_repo(repo);
-        let v = graphql_or_gh(
-            &api,
-            &open_prs_query(&repo.slug, section, page_size, cursor),
-        )?;
-        parse_open_prs_page(&v)
+        let query = open_prs_query(&repo.slug, section, page_size, cursor);
+        let v = api
+            .graphql_accepting(&query, only_check_runs_refused)
+            .or_else(|_| api.gh_graphql_accepting(&query, only_check_runs_refused))?;
+        parse_open_prs_page(v)
     }
 
     /// Over GraphQL when a token resolves, paginated up to `max`; otherwise
@@ -1446,13 +1496,132 @@ mod tests {
         assert!(pr.conflicting);
         let checks = pr.checks.unwrap();
         assert_eq!(checks.overall, CheckState::Failed);
-        assert_eq!(checks.runs[0].name, "build");
-        assert_eq!(checks.runs[0].state, CheckState::Failed);
-        assert_eq!(checks.runs[1].name, "deploy");
-        assert_eq!(checks.runs[1].state, CheckState::Running);
+        let CheckRuns::Read(runs) = &checks.runs else {
+            panic!("the contexts are readable: {checks:?}");
+        };
+        assert_eq!(runs[0].name, "build");
+        assert_eq!(runs[0].state, CheckState::Failed);
+        assert_eq!(runs[1].name, "deploy");
+        assert_eq!(runs[1].state, CheckState::Running);
         assert_eq!(pr.reviews[0].state, ReviewState::Approved);
         assert_eq!(pr.reviews[0].submitted_at, "");
         assert_eq!(pr.review_requests, vec!["bob"]);
+    }
+
+    fn refused_run(i: u64) -> Value {
+        json!({
+            "type": "FORBIDDEN",
+            "path": ["search", "nodes", 0, "commits", "nodes", 0, "commit",
+                     "statusCheckRollup", "contexts", "nodes", i],
+        })
+    }
+
+    fn open_pr_json(number: u64, state: &str, contexts: Value) -> Value {
+        json!({
+            "number": number, "url": format!("u{number}"), "title": "t",
+            "headRefName": "lev/x", "isDraft": false, "reviewDecision": null,
+            "mergeable": "MERGEABLE", "author": {"login": "me"},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {
+                "state": state, "contexts": contexts
+            }}}]},
+            "reviews": {"nodes": []}, "reviewRequests": {"nodes": []}
+        })
+    }
+
+    #[test]
+    fn a_refused_check_run_makes_only_its_pr_unreadable() {
+        let page = json!({
+            "data": {"search": {
+                "nodes": [
+                    open_pr_json(1, "FAILURE", json!({"nodes": [null, null]})),
+                    open_pr_json(2, "SUCCESS", json!({"nodes": [
+                        {"name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"}
+                    ]})),
+                ],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }},
+            "errors": [refused_run(0), refused_run(1)]
+        });
+        let parsed = parse_open_prs_page(page).unwrap();
+        let [first, second] = parsed.prs.as_slice() else {
+            panic!("two PRs: {parsed:?}");
+        };
+        let first = first.checks.as_ref().unwrap();
+        assert_eq!(first.overall, CheckState::Failed);
+        assert_eq!(first.runs, CheckRuns::Unreadable);
+        let second = second.checks.as_ref().unwrap();
+        assert_eq!(
+            second.runs,
+            CheckRuns::Read(vec![CheckRun {
+                name: "build".into(),
+                state: CheckState::Passed,
+                started_at: None,
+            }])
+        );
+    }
+
+    #[test]
+    fn only_refused_check_runs_make_an_answer_usable() {
+        fn answer(errors: Vec<Value>) -> Value {
+            json!({
+                "data": {"search": {"nodes": [{"commits": {"nodes": [{"commit": {
+                    "statusCheckRollup": {"state": "FAILURE", "contexts": {"nodes": [null, null]}}
+                }}]}}]}},
+                "errors": errors
+            })
+        }
+        let reviews_refused = json!({
+            "type": "FORBIDDEN",
+            "path": ["search", "nodes", 0, "reviews"],
+        });
+        let not_found = json!({
+            "type": "NOT_FOUND",
+            "path": ["search", "nodes", 0, "commits", "nodes", 0, "commit",
+                     "statusCheckRollup", "contexts", "nodes", 0],
+        });
+        let no_path = json!({"type": "FORBIDDEN"});
+        let ends_at_contexts = json!({
+            "type": "FORBIDDEN",
+            "path": ["search", "nodes", 0, "commits", "nodes", 0, "commit",
+                     "statusCheckRollup", "contexts"],
+        });
+        let cases = [
+            (
+                "the refused pair alone",
+                answer(vec![refused_run(0), refused_run(1)]),
+                true,
+            ),
+            (
+                "a NOT_FOUND on a contexts path",
+                answer(vec![not_found]),
+                false,
+            ),
+            (
+                "a FORBIDDEN elsewhere",
+                answer(vec![reviews_refused.clone()]),
+                false,
+            ),
+            (
+                "a refused check beside a FORBIDDEN elsewhere",
+                answer(vec![refused_run(0), reviews_refused]),
+                false,
+            ),
+            ("an error with no path", answer(vec![no_path]), false),
+            (
+                "a path ending at contexts",
+                answer(vec![ends_at_contexts]),
+                false,
+            ),
+            ("an empty errors list", answer(vec![]), false),
+            (
+                "a null data",
+                json!({"data": null, "errors": [refused_run(0)]}),
+                false,
+            ),
+        ];
+        for (name, v, want) in cases {
+            assert_eq!(only_check_runs_refused(&v), want, "{name}: {v}");
+        }
     }
 
     #[test]

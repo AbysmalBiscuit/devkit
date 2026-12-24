@@ -410,11 +410,22 @@ pub struct CheckRun {
     pub started_at: Option<String>,
 }
 
-/// Every check on a PR's head commit, and the forge's own summary of them.
+/// The checks on a PR's head commit: the forge's own summary of them, and each
+/// one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checks {
     pub overall: CheckState,
-    pub runs: Vec<CheckRun>,
+    pub runs: CheckRuns,
+}
+
+/// The single checks behind [`Checks::overall`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckRuns {
+    /// Every check on the commit.
+    Read(Vec<CheckRun>),
+    /// The forge gave the overall result and refused the single checks to this
+    /// credential.
+    Unreadable,
 }
 
 /// An open pull request with what `pr list` needs to say what to do next.

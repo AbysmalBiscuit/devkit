@@ -10,9 +10,9 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::{
-    CheckRun, CheckState, Checks, Forge, ForgeKind, HeadLookup, NewPr, OpenPr, OpenPrPage, PrBrief,
-    PrLocator, PrTimeline, Repo, Review, ReviewDecision, ReviewState, Reviewers, Role, Section,
-    locate_on,
+    CheckRun, CheckRuns, CheckState, Checks, Forge, ForgeKind, HeadLookup, NewPr, OpenPr,
+    OpenPrPage, PrBrief, PrLocator, PrTimeline, Repo, Review, ReviewDecision, ReviewState,
+    Reviewers, Role, Section, locate_on,
     rest::{Method, Rest, encode},
 };
 
@@ -333,14 +333,15 @@ fn checks_of(mr: &Mr, jobs: Vec<Job>) -> Option<Checks> {
     let pipeline = mr.head_pipeline.as_ref()?;
     Some(Checks {
         overall: pipeline_state(&pipeline.status),
-        runs: jobs
-            .into_iter()
-            .map(|j| CheckRun {
-                state: job_state(&j),
-                name: j.name,
-                started_at: j.started_at,
-            })
-            .collect(),
+        runs: CheckRuns::Read(
+            jobs.into_iter()
+                .map(|j| CheckRun {
+                    state: job_state(&j),
+                    name: j.name,
+                    started_at: j.started_at,
+                })
+                .collect(),
+        ),
     })
 }
 
@@ -932,7 +933,9 @@ mod tests {
         ]))
         .unwrap();
         let mr = mr_of(json!({"head_pipeline": {"id": 9, "project_id": 4, "status": "failed"}}));
-        let runs = checks_of(&mr, jobs).unwrap().runs;
+        let CheckRuns::Read(runs) = checks_of(&mr, jobs).unwrap().runs else {
+            panic!("job checks read as unreadable");
+        };
         let got: Vec<_> = runs.iter().map(|r| (r.name.as_str(), r.state)).collect();
         assert_eq!(got, vec![
             ("lint", CheckState::Passed),
@@ -1256,7 +1259,10 @@ mod tests {
         assert_eq!(pr.review_requests, vec!["rev"]);
         let checks = pr.checks.as_ref().unwrap();
         assert_eq!(checks.overall, CheckState::Running);
-        assert_eq!(checks.runs[0].name, "test");
+        let CheckRuns::Read(runs) = &checks.runs else {
+            panic!("the jobs are readable: {checks:?}");
+        };
+        assert_eq!(runs[0].name, "test");
         let paths: Vec<String> = s.requests().into_iter().map(|r| r.path).collect();
         assert!(
             paths.contains(&format!("{list}&per_page=25&page=2")),

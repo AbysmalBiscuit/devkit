@@ -23,12 +23,14 @@
 //!
 //! A query answers from `graphql.json` and a mutation from
 //! `graphql_mutation.json`, unless a `graphql_<n>.json` or
-//! `graphql_mutation_<n>.json` answers the n-th call of its kind. The REST
-//! read of PR `<n>` answers from `rest_pull_<n>.json` the same way, unless a
-//! `rest_pull_<n>_<k>.json` answers its k-th read. A PATCH of issue `<n>`
-//! answers from `rest_issue_<n>_patch.json` when that file exists. Otherwise a
-//! PATCH of its `status` is a 404, and any other PATCH answers with the
-//! issue's number and URL. The REST create of an issue answers from
+//! `graphql_mutation_<n>.json` answers the n-th call of its kind. A
+//! `graphql_errors.txt` there makes every `gh api graphql` call also print its
+//! contents on stderr and exit 1, as `gh` does for a response that lists
+//! errors. The REST read of PR `<n>` answers from `rest_pull_<n>.json` the same
+//! way, unless a `rest_pull_<n>_<k>.json` answers its k-th read. A PATCH of
+//! issue `<n>` answers from `rest_issue_<n>_patch.json` when that file exists.
+//! Otherwise a PATCH of its `status` is a 404, and any other PATCH answers with
+//! the issue's number and URL. The REST create of an issue answers from
 //! `rest_issue_create.json`, and the milestones from `rest_milestones.json`,
 //! each with a default. The planning statuses answer from
 //! `rest_planning_statuses.json`, a 404 when absent.
@@ -312,6 +314,10 @@ fn main() {
         match std::fs::read_to_string(dir.join(answer_for(&dir, kind))) {
             Ok(answer) => print!("{answer}"),
             Err(_) => std::process::exit(1),
+        }
+        if let Ok(stderr) = std::fs::read_to_string(dir.join("graphql_errors.txt")) {
+            eprintln!("{stderr}");
+            std::process::exit(1);
         }
         return;
     }
