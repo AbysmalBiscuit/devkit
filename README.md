@@ -94,7 +94,7 @@ bash, zsh, fish, elvish, nushell, and powershell. `--all` emits one file coverin
 
 Each of these resolves env-first, then from `~/.config/devkit/secrets.toml`. Run `devkit auth <linear|slack|github>` to store them, or `devkit doctor` to check them.
 
-GitHub works with `gh auth login` alone. devkit takes the first token it finds: `$GH_TOKEN` or `$GITHUB_TOKEN`, a token stored for the repository's owner, then `gh auth token`. The token of `gh` is usually broad, so `devkit auth github --token -` stores a fine-grained one for one owner. `devkit auth github` reports which source is in effect and whose account it belongs to. [`docs/configuration.md`](docs/configuration.md#secrets) says what a stored token does and does not limit.
+GitHub works with `gh auth login` alone. devkit takes the first token it finds: `$GH_TOKEN` or `$GITHUB_TOKEN`, a token stored for the repository's owner, then `gh auth token`. The token of `gh` is usually broad, so `devkit auth github --token -` stores a fine-grained one for one owner. `devkit auth github --new` opens GitHub's page for such a token with the permissions filled in. `devkit auth github` reports which source is in effect and whose account it belongs to. [`docs/configuration.md`](docs/configuration.md#secrets) says what a stored token does and does not limit.
 
 ## Troubleshooting
 

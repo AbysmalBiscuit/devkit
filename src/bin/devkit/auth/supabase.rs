@@ -145,7 +145,7 @@ fn browser(client: &Client, config: &RulesSupabaseConfig, with: Option<&str>) ->
     let pkce = Pkce::new();
     let page = client.authorize_url(&provider, &redirect, &pkce.challenge);
     eprintln!("Open this page to sign in with {provider}:\n\n  {page}\n");
-    open(&page);
+    super::browser::open(&page);
     let code = callback(&listener, &redirect)?;
     client.pkce(&code, &pkce.verifier)
 }
@@ -180,25 +180,6 @@ fn choose(providers: &[String], with: Option<&str>) -> Result<String> {
         .or_else(|| providers.iter().find(|p| **p == picked))
         .cloned()
         .with_context(|| format!("not one of: {}", list()))
-}
-
-/// Tries the platform's opener on `page`, leaving the printed link as the
-/// fallback.
-fn open(page: &str) {
-    let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
-        ("open", &[])
-    } else if cfg!(windows) {
-        ("cmd", &["/c", "start", ""])
-    } else {
-        ("xdg-open", &[])
-    };
-    let _ = std::process::Command::new(program)
-        .args(args)
-        .arg(page)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
 }
 
 /// Waits for the browser's request to `/callback` and returns its code.

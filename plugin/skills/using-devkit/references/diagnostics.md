@@ -4,6 +4,7 @@
 devkit auth <linear|slack> [--token <value>]   # validate + store a credential
 devkit auth github                             # report the GitHub identity devkit would use
 devkit auth github --token - [--owner <owner>]   # validate + store a token for one owner
+devkit auth github --new [--owner <owner>]       # open GitHub's token page filled in, then store the token
 devkit doctor [--json]                         # check configured credentials + diagnostics
 devkit brief [--pins-only|--if-changed]        # compact project brief
 devkit schema                                  # JSON Schema for devkit.toml, to stdout
@@ -27,6 +28,22 @@ For a repository devkit takes the first token it finds: `GH_TOKEN`, `GITHUB_TOKE
 With no `--token` and no `--owner`, the command prints the identity behind the token devkit would send, names its source, then lists `gh`'s own accounts below. Those two can differ, and the token's identity is the one devkit uses. When the issues repository and the pull request repository resolve different tokens, it prints one identity for each. It never reads standard input.
 
 With `--token -`, the command reads the token from standard input, or prompts without echo on a terminal. With `--token <value>`, it uses the value given. With `--owner` and no `--token`, it prompts on a terminal, and elsewhere it fails at once and names `--token -`. The command then checks the token against GitHub and stores it in `secrets.toml` for the owner of the project's repository. `--owner` names another owner. A token GitHub refuses is not stored. A fine-grained token covers one owner, so store one for each owner. devkit never sends a stored token to another host or for another owner's repository. Every `gh` command devkit runs for a repository gets that repository's stored token. Requests about `[github] project` carry the token of the project's owner, which must also see the issue, so a private issue of another owner has no readable status.
+
+With `--new`, the command prints a link to GitHub's page for a new fine-grained token, with the name, description, owner, expiry, and permissions filled in. On a terminal it opens the page, asks for the token without echo, checks it, and stores it for that owner. Elsewhere it prints the link and the command that stores the token, and exits without reading standard input. The link cannot choose repositories, so select them on the page. GitHub documents the filled-in fields for github.com and `ghe.com` hosts, not for GitHub Enterprise Server.
+
+The link asks for these permissions:
+
+| Permission | Access | Reason |
+|---|---|---|
+| `issues` | write | file and edit tickets, and move the status that an issue holds itself |
+| `pull_requests` | write | open, read, and edit pull requests, and request reviewers |
+| `contents` | read | read the branches and commits that a pull request is made of |
+| `statuses` | read | read the commit statuses of a pull request |
+| `organization_projects` | write | move an issue's status on the `[github] project` board |
+
+It asks for `organization_projects` only when `[github] status_source` is `project` and the token's owner is the organization that owns the project. When another organization owns the project, the command says to make a token for that owner too. That token cannot read private issues of another owner, so their status then stops working. No fine-grained token reaches a project that a user account owns. For such a project the command says so first, and `status_source = "issue"` keeps status working.
+
+GitHub offers no fine-grained permission for its Checks API. `pr list` reads check results together with commit statuses, so GitHub can refuse them to a fine-grained token.
 
 A stored token limits what devkit itself can do. It does not contain an agent that runs as the same user, because that agent can still run `gh auth token`.
 

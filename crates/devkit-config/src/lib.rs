@@ -1185,6 +1185,14 @@ pub struct ProjectRef {
     pub number: u64,
 }
 
+impl ProjectRef {
+    /// The account that owns the project: the one it names, or `issues_owner`,
+    /// the owner of the issues repository.
+    pub fn owner_or<'a>(&'a self, issues_owner: &'a str) -> &'a str {
+        self.owner.as_deref().unwrap_or(issues_owner)
+    }
+}
+
 /// `[github] project` as written: a bare number or `"owner/N"`.
 #[derive(Debug, Clone, JsonSchema, Deserialize, Serialize)]
 #[serde(untagged)]

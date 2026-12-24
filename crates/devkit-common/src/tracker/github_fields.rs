@@ -91,7 +91,7 @@ pub fn read_query(
     let board = match (on_project, project) {
         (true, Some(p)) => format!(
             "\n  repositoryOwner(login: {po}) {{ ... on ProjectV2Owner {{ projectV2(number: {n}) {{ id }} }} }}",
-            po = Json::from(p.owner.as_deref().unwrap_or(owner)),
+            po = Json::from(p.owner_or(owner)),
             n = p.number,
         ),
         _ => String::new(),

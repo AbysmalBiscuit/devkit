@@ -11,9 +11,13 @@ use devkit_common::{
     secrets, slack,
     tracker::linear,
 };
+use devkit_config::StatusSource;
+use new_token::{Board, TokenPage};
 
 use crate::Provider;
 
+mod browser;
+mod new_token;
 mod supabase;
 
 pub use supabase::SupabaseLogin;
@@ -32,6 +36,7 @@ pub fn run(
     provider: Provider,
     token: Option<String>,
     owner: Option<String>,
+    new: bool,
     login: SupabaseLogin,
 ) -> Result<()> {
     if !matches!(provider, Provider::Supabase) && login.any() {
@@ -42,6 +47,9 @@ pub fn run(
     if !matches!(provider, Provider::Github) && owner.is_some() {
         anyhow::bail!("--owner applies to `devkit auth github` alone");
     }
+    if !matches!(provider, Provider::Github) && new {
+        anyhow::bail!("--new applies to `devkit auth github` alone");
+    }
     if let Provider::Supabase = provider {
         anyhow::ensure!(
             token.is_none(),
@@ -50,7 +58,7 @@ pub fn run(
         return supabase::run(login);
     }
     if let Provider::Github = provider {
-        return github(token, owner);
+        return github(token, owner, new);
     }
     let token = acquire(provider, token)?;
     let path = secrets::secrets_path();
@@ -92,11 +100,15 @@ fn piped_stdin() -> Result<Option<String>> {
     Ok(Some(buf.trim().to_string()))
 }
 
-fn prompt_token(provider: Provider) -> Result<String> {
-    eprintln!("{}", hint(provider));
+fn hidden_prompt(provider: Provider) -> Result<String> {
     let entered = rpassword::prompt_password(format!("Paste your {} token: ", provider.label()))
         .context("reading token")?;
     Ok(entered.trim().to_string())
+}
+
+fn prompt_token(provider: Provider) -> Result<String> {
+    eprintln!("{}", hint(provider));
+    hidden_prompt(provider)
 }
 
 fn acquire(provider: Provider, token: Option<String>) -> Result<String> {
@@ -113,18 +125,46 @@ fn hint(provider: Provider) -> &'static str {
     match provider {
         Provider::Linear => "Create a Personal API Key at https://linear.app/settings/api",
         Provider::Slack => "Create a bot token on your Slack app's OAuth & Permissions page",
-        Provider::Github => {
-            "Create a fine-grained token at https://github.com/settings/personal-access-tokens"
-        }
+        Provider::Github => "Create a fine-grained token with `devkit auth github --new`",
         Provider::Supabase => "run: devkit auth supabase",
     }
 }
 
-fn github(token: Option<String>, owner: Option<String>) -> Result<()> {
-    match github_token(token, owner.is_some())? {
-        Some(token) => store_github(&token, owner),
-        None => report_github(),
+fn github(token: Option<String>, owner: Option<String>, new: bool) -> Result<()> {
+    if new {
+        return new_github_token(owner);
     }
+    let Some(token) = github_token(token, owner.is_some())? else {
+        return report_github();
+    };
+    let project = github_project();
+    let owner = token_owner(owner, &project.repos)?;
+    store_github(&project.host, &owner, &token)
+}
+
+/// Shows the page that creates a token for `owner`, then takes the token from
+/// the hidden prompt. Off a terminal nothing is read: the command that stores
+/// the token is printed instead.
+fn new_github_token(owner: Option<String>) -> Result<()> {
+    let project = github_project();
+    let owner = token_owner(owner, &project.repos)?;
+    let board = project.board.map(|(holder, number)| Board {
+        owner_kind: github::owner_kind(&project.host, &holder).map_err(|e| format!("{e:#}")),
+        owner: holder,
+        number,
+    });
+    let page = TokenPage::new(&project.host, &owner, board.as_ref());
+    print!("{page}");
+    if !std::io::stdin().is_terminal() {
+        println!(
+            "Then store the token. This command reads it from standard input:\n\n  devkit auth github --token - --owner {owner}"
+        );
+        return Ok(());
+    }
+    browser::open(&page.url);
+    let token = hidden_prompt(Provider::Github)?;
+    anyhow::ensure!(!token.is_empty(), "no token given");
+    store_github(&project.host, &owner, &token)
 }
 
 /// The GitHub token to store: `-` reads standard input or prompts on a
@@ -239,16 +279,31 @@ fn gh_auth_status_hosts() -> serde_json::Value {
         .unwrap_or_default()
 }
 
-/// The GitHub host this project uses (its forge's when that forge is GitHub,
-/// GitHub Enterprise included, github.com otherwise), and the project's
-/// repositories on that host.
-fn github_project() -> (String, Vec<Repo>) {
+/// What the project devkit runs in says about GitHub.
+struct GithubProject {
+    /// Its forge's host when that forge is GitHub, GitHub Enterprise included,
+    /// github.com otherwise.
+    host: String,
+    /// Its repositories on that host.
+    repos: Vec<Repo>,
+    /// The owner and number of the project board that holds its issues' status.
+    board: Option<(String, u64)>,
+}
+
+fn github_project() -> GithubProject {
     let cfg = devkit_ports::load::load(None, Path::new(".")).ok();
     let (forge, gh) = match cfg {
         Some(l) => (l.config.forge, l.config.github),
         None => Default::default(),
     };
     let resolved = devkit_common::forge::resolve(&forge, &gh, ".", None);
+    let issues_owner = resolved.repos.issues().map(Repo::owner).unwrap_or_default();
+    let board = gh
+        .project
+        .as_ref()
+        .filter(|_| gh.status_source() == StatusSource::Project)
+        .map(|project| (project.owner_or(issues_owner).to_string(), project.number))
+        .filter(|(owner, _)| !owner.is_empty());
     let host = resolved.repos.github_host().to_string();
     let repos = [resolved.repos.prs(), resolved.repos.issues()]
         .into_iter()
@@ -256,12 +311,13 @@ fn github_project() -> (String, Vec<Repo>) {
         .filter(|repo| same_host(&repo.host, &host))
         .cloned()
         .collect();
-    (host, repos)
+    GithubProject { host, repos, board }
 }
 
-fn store_github(token: &str, owner: Option<String>) -> Result<()> {
-    let (host, repos) = github_project();
-    let owner = match owner {
+/// The owner to store a token for: the one given, else the owner of the
+/// project's repository.
+fn token_owner(given: Option<String>, repos: &[Repo]) -> Result<String> {
+    let owner = match given {
         Some(owner) => owner,
         None => repos
             .first()
@@ -275,23 +331,27 @@ fn store_github(token: &str, owner: Option<String>) -> Result<()> {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
         "--owner must be a GitHub account name of ASCII letters, digits, '-' and '_'"
     );
+    Ok(owner)
+}
+
+fn store_github(host: &str, owner: &str, token: &str) -> Result<()> {
     let login = Steps::new()
         .during("Validating GitHub token...", || {
-            github::validate(&host, token)
+            github::validate(host, token)
         })
         .context("validating GitHub token")?;
     let path = secrets::secrets_path();
-    secrets::store_github_token_at(&path, &host, &owner, token)?;
+    secrets::store_github_token_at(&path, host, owner, token)?;
     println!("✓ github: {login}, for repositories of {owner} on {host}");
     println!("  saved to {}", path.display());
-    if let Some(var) = github::env_override(&host) {
+    if let Some(var) = github::env_override(host) {
         println!("  {var} is set, and wins over a stored token");
     }
     Ok(())
 }
 
 fn report_github() -> Result<()> {
-    let (host, repos) = github_project();
+    let GithubProject { host, repos, .. } = github_project();
     let apis: Vec<Api> = if repos.is_empty() {
         vec![Api::new(&host)]
     } else {

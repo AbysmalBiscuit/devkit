@@ -121,6 +121,11 @@ enum Cmd {
         /// to the owner of the project's repository.
         #[arg(long)]
         owner: Option<String>,
+        /// Open GitHub's page for a new fine-grained token, filled in for the
+        /// owner, then prompt for the token and store it. Off a terminal, print
+        /// the link and the command that stores the token. `github` only.
+        #[arg(long, conflicts_with = "token")]
+        new: bool,
         #[command(flatten)]
         supabase: auth::SupabaseLogin,
     },
@@ -559,8 +564,9 @@ fn main() -> Result<()> {
                     provider,
                     token,
                     owner,
+                    new,
                     supabase,
-                } => auth::run(provider, token, owner, supabase),
+                } => auth::run(provider, token, owner, new, supabase),
                 Cmd::Brief {
                     pins_only,
                     if_changed,
