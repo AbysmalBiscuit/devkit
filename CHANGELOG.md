@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.14.35](https://github.com/AbysmalBiscuit/devkit/compare/v0.14.34...v0.14.35) (2026-12-24)
+
+
+### Features
+
+* **auth:** open a prefilled GitHub token page ([#513](https://github.com/AbysmalBiscuit/devkit/issues/513)) ([730dd0d](https://github.com/AbysmalBiscuit/devkit/commit/730dd0d6d488b39261902f25c58eaaf4b04ee245))
+* **auth:** store a GitHub token per owner ([#512](https://github.com/AbysmalBiscuit/devkit/issues/512)) ([b83243f](https://github.com/AbysmalBiscuit/devkit/commit/b83243f664488465a1ee09d95500e967eae265d3))
+* **ticket:** create and edit GitHub issues through the API ([#511](https://github.com/AbysmalBiscuit/devkit/issues/511)) ([ca768ce](https://github.com/AbysmalBiscuit/devkit/commit/ca768ce5b772b00df02d9f704ef5d77126c11c2d))
+* **ticket:** show the native status of open GitHub issues ([#510](https://github.com/AbysmalBiscuit/devkit/issues/510)) ([f44e822](https://github.com/AbysmalBiscuit/devkit/commit/f44e8223f224ccc90ffbe304723ee5a8e8e0a86f))
+* **tracker:** use the native GitHub issue status as a status source ([#509](https://github.com/AbysmalBiscuit/devkit/issues/509)) ([ef7570e](https://github.com/AbysmalBiscuit/devkit/commit/ef7570e8e22e51907d41767369b50b66930c1f50))
+
+
+### Bug Fixes
+
+* **auth:** keep working when a token cannot read check runs ([#518](https://github.com/AbysmalBiscuit/devkit/issues/518)) ([27f1ea7](https://github.com/AbysmalBiscuit/devkit/commit/27f1ea7744d8e964f2103b590c0a687f03333c8e))
+* **commit:** commit a named path that the index already deletes ([#515](https://github.com/AbysmalBiscuit/devkit/issues/515)) ([b1f39e8](https://github.com/AbysmalBiscuit/devkit/commit/b1f39e872e1d665d7c6cb2b6959679bd75da07bd))
+* **deps:** update serde_json past advisories ([#507](https://github.com/AbysmalBiscuit/devkit/issues/507)) ([0b97558](https://github.com/AbysmalBiscuit/devkit/commit/0b975583cf9439efb2777735c4eac8fd7e579b83))
+
 ## [0.14.34](https://github.com/AbysmalBiscuit/devkit/compare/v0.14.33...v0.14.34) (2026-11-29)
 
 
