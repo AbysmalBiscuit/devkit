@@ -283,17 +283,7 @@ fn commit_locked(
     fs::copy(&original, &replacement)?;
     match source {
         Source::Paths(paths) => {
-            private(dir, &replacement, &no_hooks)?
-                .args([
-                    "--literal-pathspecs",
-                    "restore",
-                    "--staged",
-                    "--source",
-                    &selected_tree,
-                    "--",
-                ])
-                .args(paths.iter().copied())
-                .output()?;
+            take_committed(dir, top, paths, &selected_tree, &replacement, &no_hooks)?;
         }
         Source::Patch(_) => replay_staging(
             top,
@@ -353,6 +343,55 @@ fn commit_locked(
         ));
     }
     Ok(report)
+}
+
+/// Gives `replacement` the entries `selected_tree` has under `paths`. Only
+/// the files that differ are restored, because `git restore` refuses a path
+/// that neither side holds, such as a deletion the index already had.
+fn take_committed(
+    dir: &Path,
+    top: &Path,
+    paths: &[&str],
+    selected_tree: &str,
+    replacement: &Path,
+    no_hooks: &Path,
+) -> Result<()> {
+    let differing = private(dir, replacement, no_hooks)?
+        .args([
+            "--literal-pathspecs",
+            "diff-index",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            selected_tree,
+            "--",
+        ])
+        .args(paths.iter().copied())
+        .wait()?;
+    ensure!(
+        differing.status.success(),
+        "git diff-index failed ({}):\n{}",
+        differing.status,
+        String::from_utf8_lossy(&differing.stderr).trim()
+    );
+    if differing.stdout.is_empty() {
+        return Ok(());
+    }
+    private(top, replacement, no_hooks)?
+        .args([
+            "--literal-pathspecs",
+            "restore",
+            "--staged",
+            "--source",
+            selected_tree,
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ])
+        .input(differing.stdout)
+        .output()?;
+    Ok(())
 }
 
 /// Replays the staging `prior` held, relative to `base`, onto `selected` in

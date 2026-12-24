@@ -139,6 +139,63 @@ fn files_commits_a_deleted_path() {
 }
 
 #[test]
+fn files_commits_a_deletion_the_index_already_holds() {
+    let repo = repo();
+    let dir = repo.path();
+    git(dir, &["rm", "-q", "a.txt"]);
+    std::fs::write(dir.join("b.txt"), lines("b.txt", &[1])).unwrap();
+
+    let out = commit(dir, &[
+        "--files",
+        "a.txt",
+        "b.txt",
+        "--subject",
+        "chore: drop a",
+    ]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(changed_in_head(dir), "D\ta.txt\nM\tb.txt\n");
+    assert_eq!(staged(dir), "");
+}
+
+#[test]
+fn files_leaves_the_index_matching_the_commit_for_every_named_path() {
+    let repo = repo();
+    let dir = repo.path();
+    let sub = dir.join("d");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("gone.txt"), "gone\n").unwrap();
+    std::fs::write(sub.join("kept.txt"), "committed\n").unwrap();
+    git(dir, &["add", "d"]);
+    git(dir, &["commit", "-qm", "d"]);
+    git(dir, &["rm", "-q", "a.txt", "d/gone.txt"]);
+    std::fs::write(sub.join("kept.txt"), "staged\n").unwrap();
+    std::fs::write(sub.join("dropped.txt"), "staged only\n").unwrap();
+    std::fs::write(dir.join("b.txt"), lines("b.txt", &[2])).unwrap();
+    git(dir, &["add", "d", "b.txt"]);
+    std::fs::write(sub.join("kept.txt"), "working tree\n").unwrap();
+    std::fs::remove_file(sub.join("dropped.txt")).unwrap();
+
+    let out = devkit_commit(dir)
+        .current_dir(&sub)
+        .args(["--files", ".", "../a.txt", "--subject", "chore: update d"])
+        .output()
+        .expect("run devkit");
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        changed_in_head(dir),
+        "D\ta.txt\nD\td/gone.txt\nM\td/kept.txt\n"
+    );
+    assert_eq!(git(dir, &["show", "HEAD:d/kept.txt"]), "working tree\n");
+    assert_eq!(
+        git(dir, &["diff", "--cached", "--name-only"]),
+        "b.txt\n",
+        "only b.txt, which the commit does not name, is still staged"
+    );
+}
+
+#[test]
 fn a_rejected_files_commit_leaves_the_index_as_it_was() {
     let repo = repo();
     let dir = repo.path();
