@@ -17,6 +17,7 @@ pub struct CommandFailed {
     pub args: Vec<String>,
     pub status: ExitStatus,
     pub stderr: String,
+    pub stdout: String,
 }
 
 impl fmt::Display for CommandFailed {
@@ -38,6 +39,11 @@ impl std::error::Error for CommandFailed {}
 /// what failed.
 pub fn failed_stderr(e: &anyhow::Error) -> Option<&str> {
     e.downcast_ref::<CommandFailed>().map(|f| f.stderr.as_str())
+}
+
+/// The stdout a [`CommandFailed`] behind `e` printed before it exited non-zero.
+pub fn failed_stdout(e: &anyhow::Error) -> Option<&str> {
+    e.downcast_ref::<CommandFailed>().map(|f| f.stdout.as_str())
 }
 
 /// Run a command with extra environment variables, capture stdout; the error
@@ -112,6 +118,7 @@ fn checked(out: std::process::Output, program: &str, args: &[&str]) -> Result<St
             args: args.iter().map(|a| a.to_string()).collect(),
             status: out.status,
             stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         }
         .into());
     }
@@ -229,6 +236,11 @@ mod tests {
     fn capture_reports_stderr_on_failure() {
         let err = capture("sh", &["-c", "echo boom >&2; exit 3"], None).unwrap_err();
         assert!(err.to_string().contains("boom"));
+    }
+    #[test]
+    fn failed_stdout_carries_what_a_failed_command_printed() {
+        let err = capture("sh", &["-c", "echo partial; exit 1"], None).unwrap_err();
+        assert_eq!(failed_stdout(&err).map(str::trim), Some("partial"));
     }
     #[test]
     fn capture_returns_stdout() {

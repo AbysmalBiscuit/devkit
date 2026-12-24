@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 use devkit_common::{
-    forge::{CheckState, Forge, OpenPr, OpenPrPage, Repo, ReviewDecision, ReviewState, Section},
+    forge::{
+        CheckRuns, CheckState, Forge, OpenPr, OpenPrPage, Repo, ReviewDecision, ReviewState,
+        Section,
+    },
     tracker::{Tracker, TrackerKind},
 };
 use serde::{Deserialize, Serialize};
@@ -92,7 +95,7 @@ fn name_ignored(name: &str, ignored: &[String]) -> bool {
 /// non-ignored checks so a single known-broken check (e.g. a deploy left red by
 /// an unfinished PR) no longer fails the column; ignored failures are counted
 /// so they can still be surfaced. Falls back to the forge's overall state when
-/// no runs are present.
+/// no runs are present or readable.
 enum Checks {
     /// No checks at all.
     None,
@@ -105,13 +108,20 @@ enum Checks {
     /// Non-ignored checks that failed, by name (empty when only the overall
     /// state was available).
     Fail(Vec<String>),
+    /// The overall result alone: the token cannot read the single checks, so
+    /// neither a failing name nor an ignored failure is known.
+    Overall(CheckState),
 }
 
 fn check_verdict(pr: &OpenPr, ignored: &[String]) -> Checks {
     let Some(checks) = &pr.checks else {
         return Checks::None;
     };
-    if checks.runs.is_empty() {
+    let runs = match &checks.runs {
+        CheckRuns::Unreadable => return Checks::Overall(checks.overall),
+        CheckRuns::Read(runs) => runs,
+    };
+    if runs.is_empty() {
         return match checks.overall {
             CheckState::Passed => Checks::Ok { masked: 0 },
             CheckState::Running => Checks::Run,
@@ -124,7 +134,7 @@ fn check_verdict(pr: &OpenPr, ignored: &[String]) -> Checks {
     // per name (by `started_at`); checks with no timestamp are already unique
     // per name, so they pass through untouched.
     let mut latest: Vec<&devkit_common::forge::CheckRun> = Vec::new();
-    for c in &checks.runs {
+    for c in runs {
         match latest.iter_mut().find(|e| e.name == c.name) {
             Some(prev) if c.started_at > prev.started_at => *prev = c,
             Some(_) => {}
@@ -162,6 +172,14 @@ fn checks_cell(c: &Checks) -> String {
         Checks::Ok { masked } => format!("ok ({masked} ignored)"),
         Checks::Fail(names) if names.is_empty() => "fail".to_string(),
         Checks::Fail(names) => format!("fail: {}", names.join(", ")),
+        Checks::Overall(state) => {
+            let word = match state {
+                CheckState::Passed => "ok",
+                CheckState::Running => "run",
+                CheckState::Failed => "fail",
+            };
+            format!("{word} (token cannot read single checks)")
+        }
     }
 }
 
@@ -265,6 +283,18 @@ fn re_review_requested(pr: &OpenPr) -> bool {
         .any(|login| requesters.contains(&login.as_str()))
 }
 
+/// The action for a PR whose review gates are clear. An overall result that is
+/// still running does not read as ready: a failed check may hide behind it.
+fn merge_action(pr: &OpenPr, ignored: &[String]) -> &'static str {
+    match check_verdict(pr, ignored) {
+        Checks::Fail(_) | Checks::Overall(CheckState::Failed) => "fix CI -> merge",
+        Checks::Overall(CheckState::Running) => "await CI -> merge",
+        Checks::None | Checks::Ok { .. } | Checks::Run | Checks::Overall(CheckState::Passed) => {
+            "MERGE"
+        }
+    }
+}
+
 fn mine_action(pr: &OpenPr, ignored: &[String]) -> String {
     if pr.is_draft {
         return "draft".into();
@@ -281,19 +311,15 @@ fn mine_action(pr: &OpenPr, ignored: &[String]) -> String {
     if approved(pr) {
         if conflict {
             "rebase -> merge".into()
-        } else if matches!(check_verdict(pr, ignored), Checks::Fail(_)) {
-            "fix CI -> merge".into()
         } else {
-            "MERGE".into()
+            merge_action(pr, ignored).into()
         }
     } else if review_in_flight(pr) {
         format!("awaiting review{}", if conflict { "; rebase" } else { "" })
     } else if conflict {
         "rebase -> merge (unreviewed)".into()
-    } else if matches!(check_verdict(pr, ignored), Checks::Fail(_)) {
-        "fix CI -> merge (unreviewed)".into()
     } else {
-        "MERGE (unreviewed)".into()
+        format!("{} (unreviewed)", merge_action(pr, ignored))
     }
 }
 
@@ -811,7 +837,7 @@ mod tests {
               { "number": 10, "url": "u10", "headRefName": "lev/eng-1-foo",
                 "isDraft": false, "reviewDecision": "APPROVED", "mergeable": "MERGEABLE",
                 "author": {"login": "me"},
-                "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]},
+                "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS", "contexts": {"nodes": []}}}}]},
                 "reviews": {"nodes": [{"author": {"login": "alice"}, "state": "APPROVED", "submittedAt": "2026-06-20T10:00:00Z"}]},
                 "reviewRequests": {"nodes": []} }
             ])),
@@ -919,6 +945,48 @@ mod tests {
         assert_eq!(pr.reviews[0].submitted_at, "");
     }
 
+    fn unreadable_node(decision: Option<&str>, rollup: &str, mergeable: &str) -> OpenPr {
+        node(serde_json::json!({
+            "number": 1, "url": "u", "headRefName": "h",
+            "isDraft": false, "reviewDecision": decision, "mergeable": mergeable,
+            "author": {"login": "x"},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {
+                "state": rollup, "contexts": null
+            }}}]},
+            "reviews": {"nodes": []}, "reviewRequests": {"nodes": []}
+        }))
+    }
+
+    #[test]
+    fn unreadable_checks_show_the_overall_result() {
+        let cell = |state: &str| {
+            checks_cell(&check_verdict(
+                &unreadable_node(None, state, "MERGEABLE"),
+                &[],
+            ))
+        };
+        assert_eq!(cell("SUCCESS"), "ok (token cannot read single checks)");
+        assert_eq!(cell("PENDING"), "run (token cannot read single checks)");
+        assert_eq!(cell("FAILURE"), "fail (token cannot read single checks)");
+    }
+
+    #[test]
+    fn unreadable_checks_never_read_as_ready_unless_all_passed() {
+        let approved = |state: &str| unreadable_node(Some("APPROVED"), state, "MERGEABLE");
+        assert_eq!(mine_action(&approved("SUCCESS"), &[]), "MERGE");
+        assert_eq!(mine_action(&approved("PENDING"), &[]), "await CI -> merge");
+        assert_eq!(mine_action(&approved("FAILURE"), &[]), "fix CI -> merge");
+        assert_eq!(
+            mine_action(&approved("FAILURE"), &["*".to_string()]),
+            "fix CI -> merge"
+        );
+        let unreviewed = unreadable_node(None, "PENDING", "MERGEABLE");
+        assert_eq!(
+            mine_action(&unreviewed, &[]),
+            "await CI -> merge (unreviewed)"
+        );
+    }
+
     fn mine_node(
         decision: Option<&str>,
         mergeable: &str,
@@ -927,7 +995,7 @@ mod tests {
     ) -> OpenPr {
         let commits = match rollup {
             Some(s) => {
-                serde_json::json!({"nodes": [{"commit": {"statusCheckRollup": {"state": s}}}]})
+                serde_json::json!({"nodes": [{"commit": {"statusCheckRollup": {"state": s, "contexts": {"nodes": []}}}}]})
             }
             None => serde_json::json!({"nodes": []}),
         };
@@ -1170,7 +1238,7 @@ mod tests {
             "number": 1, "url": "u", "headRefName": "h", "isDraft": false,
             "reviewDecision": null, "mergeable": mergeable,
             "author": {"login": "me"},
-            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": rollup}}}]},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": rollup, "contexts": {"nodes": []}}}}]},
             "reviews": reviews, "reviewRequests": requests
         }))
     }
@@ -1312,7 +1380,7 @@ mod tests {
         let pr = node(serde_json::json!({
             "number": 3348, "url": "u", "headRefName": "lev/swe-9898-foo", "isDraft": false,
             "reviewDecision": "", "mergeable": "MERGEABLE", "author": {"login": "me"},
-            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE", "contexts": {"nodes": []}}}}]},
             "reviews": {"nodes": [
                 {"author": {"login": "igor"}, "state": "CHANGES_REQUESTED", "submittedAt": "2026-06-23T12:01:19Z"},
                 {"author": {"login": "biscuit"}, "state": "COMMENTED", "submittedAt": "2026-06-24T17:54:39Z"},

@@ -273,6 +273,14 @@ github = "sweeper[bot]"
         std::fs::write(self.bin.path().join("graphql.json"), body).expect("write graphql answer");
     }
 
+    /// Answer every `gh api graphql` query with `body` and exit 1 with
+    /// `stderr`, as `gh` does for a response that lists errors.
+    pub fn serve_graphql_with_errors(&self, body: &str, stderr: &str) {
+        self.serve_graphql(body);
+        std::fs::write(self.bin.path().join("graphql_errors.txt"), stderr)
+            .expect("write graphql errors");
+    }
+
     /// Answer the `n`-th `gh api graphql` query (from 1) with `body`, ahead of
     /// [`Fake::serve_graphql`].
     pub fn serve_graphql_nth(&self, n: u64, body: &str) {

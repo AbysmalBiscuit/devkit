@@ -279,6 +279,12 @@ impl Place {
         }
     }
 
+    /// Whether the place is on `[github] project`: membership of it, or a field
+    /// of its items.
+    pub fn on_github_project(&self) -> bool {
+        matches!(self, Place::Project | Place::ProjectField { .. })
+    }
+
     /// Whether `kind`'s tracker has this place.
     pub fn valid_for(&self, kind: TrackerKind) -> bool {
         use Place::*;
@@ -732,8 +738,7 @@ fn github_writable(
     place: &Place,
     cx: &FieldContext<'_>,
 ) -> std::result::Result<(), String> {
-    let on_project = matches!(place, Place::Project | Place::ProjectField { .. });
-    if on_project && !cx.github_project {
+    if place.on_github_project() && !cx.github_project {
         return Err(format!(
             "is written to `{}`, which needs `[github] project`. Set `[github] project`, or \
              remove the field.",
