@@ -184,7 +184,7 @@ fn legend_lines() -> [String; 2] {
             ui::red("needs you"),
             ui::green("ready to land"),
             ui::yellow("waiting on author"),
-            ui::dim("passive (awaiting review · draft)"),
+            ui::dim("passive (awaiting review · await CI · draft)"),
         ),
         ui::dim("old -> new in a cell = value changed since the last run."),
     ]

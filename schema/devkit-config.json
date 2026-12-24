@@ -371,7 +371,7 @@
         },
         "ignored_checks": {
           "default": [],
-          "description": "Glob patterns for status-check names to discount from a PR's CHECK\nverdict — e.g. a deploy left red by an unfinished PR. Matched\ncase-insensitively against each check's name; a PR reads green when only\nignored checks fail, and the ignored failures are still surfaced in the\ntriage output rather than hidden.",
+          "description": "Glob patterns for status-check names to discount from a PR's CHECK\nverdict — e.g. a deploy left red by an unfinished PR. Matched\ncase-insensitively against each check's name; a PR reads green when only\nignored checks fail, and the ignored failures are still surfaced in the\ntriage output rather than hidden. It has no effect on a PR whose single\nchecks the token cannot read.",
           "items": {
             "type": "string"
           },

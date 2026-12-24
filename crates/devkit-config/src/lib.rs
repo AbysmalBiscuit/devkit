@@ -2246,7 +2246,8 @@ pub struct Defaults {
     /// verdict — e.g. a deploy left red by an unfinished PR. Matched
     /// case-insensitively against each check's name; a PR reads green when only
     /// ignored checks fail, and the ignored failures are still surfaced in the
-    /// triage output rather than hidden.
+    /// triage output rather than hidden. It has no effect on a PR whose single
+    /// checks the token cannot read.
     #[serde(default)]
     pub ignored_checks: Vec<String>,
     /// Width of each app's port-band scan window for stray detection:
