@@ -20,6 +20,7 @@ const GRAPHQL_REFUSED: &str = r#"{"message":"GitHub GraphQL is not available"}"#
 const ACME_APP: &str = "\n[forge]\nkind = \"github\"\nrepo = \"acme/app\"\n\n[github]\nissues_repo = \"track/issues\"\nstatus_source = \"issue\"\n\n[tracker]\nkind = \"github\"\n\n[ticket.events.start]\nto = \"In progress\"\n";
 const PLANNING_STATUSES: &str = r#"[{"id":3,"name":"Todo","category":"planned"},{"id":4,"name":"In progress","category":"started"}]"#;
 const ACME_BOARD: &str = "\n[forge]\nkind = \"github\"\nrepo = \"acme/app\"\n\n[github]\nissues_repo = \"acme/app\"\nproject = 3\nstatus_source = \"project\"\n\n[tracker]\nkind = \"github\"\n";
+const ACME_FIELDS: &str = "\n[forge]\nkind = \"github\"\nrepo = \"acme/app\"\n\n[github]\nissues_repo = \"acme/app\"\nproject = 3\nstatus_source = \"issue\"\n\n[tracker]\nkind = \"github\"\n\n[ticket.fields.github.estimate]\ntype = \"number\"\nwhere = { project_field = \"F\", name = \"Estimate\" }\n";
 const PAGE: &str = "https://github.com/settings/personal-access-tokens/new?";
 
 #[test]
@@ -279,6 +280,56 @@ fn new_warns_that_no_token_reaches_a_users_board() {
     let warning = stdout
         .find("status_source = \"issue\"")
         .expect("stdout must warn about the status source");
+    let page = stdout.find(PAGE).expect("stdout must print the page");
+    assert!(
+        warning < page,
+        "the warning must come before the page it applies to: {output}"
+    );
+}
+
+#[test]
+fn new_asks_for_projects_when_a_ticket_field_is_on_an_organizations_board() {
+    let fake = ghfake::Fake::with_origin_and(ACME_FIELDS, "git@github.com:acme/app.git");
+    let api = board_owner_is("Organization");
+    let out = run_with_open_stdin(&fake, &["auth", "github", "--new"], &[(
+        API_ENV,
+        &api.url(),
+    )]);
+    let output = text(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    assert!(
+        out.status.success(),
+        "--new must succeed off a terminal: {output}"
+    );
+    assert!(
+        page_in(&stdout).contains("organization_projects=write"),
+        "a ticket field on an organization's board needs project access on the page: {output}"
+    );
+}
+
+#[test]
+fn new_warns_that_no_token_reaches_ticket_fields_on_a_users_board() {
+    let fake = ghfake::Fake::with_origin_and(ACME_FIELDS, "git@github.com:acme/app.git");
+    let api = board_owner_is("User");
+    let out = run_with_open_stdin(&fake, &["auth", "github", "--new"], &[(
+        API_ENV,
+        &api.url(),
+    )]);
+    let output = text(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    assert!(
+        out.status.success(),
+        "--new must succeed off a terminal: {output}"
+    );
+    assert!(
+        !page_in(&stdout).contains("organization_projects"),
+        "a user's board takes no project access on the page: {output}"
+    );
+    let warning = stdout
+        .find("Ticket fields on that project do not work with this token")
+        .expect("stdout must warn that ticket fields do not work with this token");
     let page = stdout.find(PAGE).expect("stdout must print the page");
     assert!(
         warning < page,

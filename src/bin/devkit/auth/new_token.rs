@@ -18,12 +18,38 @@ pub struct Permission {
     needed: Needed,
 }
 
-/// The project board that holds the issues' status.
+/// The project board that holds the issues' status, ticket fields, or both.
 pub struct Board {
     pub owner: String,
     pub number: u64,
     /// What kind of account `owner` is, or why that could not be read.
     pub owner_kind: Result<OwnerKind, String>,
+    pub holds: Holds,
+}
+
+/// What a project board holds that devkit reads and writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holds {
+    Status,
+    Fields,
+    StatusAndFields,
+}
+
+impl Holds {
+    fn label(self) -> &'static str {
+        match self {
+            Holds::Status => "status",
+            Holds::Fields => "ticket fields",
+            Holds::StatusAndFields => "status and ticket fields",
+        }
+    }
+
+    fn needs(self) -> &'static str {
+        match self {
+            Holds::Status => "needs",
+            Holds::Fields | Holds::StatusAndFields => "need",
+        }
+    }
 }
 
 /// GitHub's page for a new token, and what to tell the person who fills it in.
@@ -37,7 +63,8 @@ pub struct TokenPage {
 
 impl TokenPage {
     /// The page for a token that reaches `owner`'s repositories on `host`.
-    /// `board` is the project that holds the issues' status, when one does.
+    /// `board` is the project that holds the issues' status, ticket fields, or
+    /// both, if any.
     pub fn new(host: &str, owner: &str, board: Option<&Board>) -> TokenPage {
         let on_board = board.is_some_and(|b| {
             b.owner_kind == Ok(OwnerKind::Organization) && b.owner.eq_ignore_ascii_case(owner)
@@ -127,7 +154,7 @@ const PERMISSIONS: [Permission; 5] = [
     Permission {
         name: "organization_projects",
         access: "write",
-        reason: "move an issue's status on the `[github] project` board",
+        reason: "move an issue's status and write ticket fields on the `[github] project` board",
         needed: Needed::OrganizationBoard,
     },
 ];
@@ -143,18 +170,32 @@ fn board_note(board: &Board, owner: &str) -> Option<String> {
         owner: holder,
         number,
         owner_kind,
+        holds,
     } = board;
+    let (label, needs, without) = (holds.label(), holds.needs(), without_board(*holds));
     match owner_kind {
         Ok(OwnerKind::User) => Some(format!(
-            "The user account {holder} owns project {number}, and a fine-grained token cannot reach a user's project. Set `status_source = \"issue\"` under `[github]` to keep status working."
+            "The user account {holder} owns project {number}, and a fine-grained token cannot reach a user's project. {without}"
         )),
         _ if !holder.eq_ignore_ascii_case(owner) => Some(format!(
-            "{holder} owns project {number}, so its status needs a token for that owner too: `devkit auth github --new --owner {holder}`. That token cannot read private issues of another owner, and their status then stops working."
+            "{holder} owns project {number}, so its {label} {needs} a token for that owner too: `devkit auth github --new --owner {holder}`. That token cannot read private issues of another owner, so devkit cannot reach the {label} of those issues."
         )),
         Ok(OwnerKind::Organization) => None,
         Err(why) => Some(format!(
-            "Could not tell whether {holder}, which owns project {number}, is an organization ({why}). If it is, set the organization permission \"Projects\" to read and write on the page. If it is a user account, a fine-grained token cannot reach the project: set `status_source = \"issue\"` under `[github]`."
+            "Could not tell whether {holder}, which owns project {number}, is an organization ({why}). If it is, set the organization permission \"Projects\" to read and write on the page. If it is a user account, a fine-grained token cannot reach the project, and this applies: {without}"
         )),
+    }
+}
+
+/// What to do, and what stops working, when no fine-grained token reaches the
+/// board.
+fn without_board(holds: Holds) -> &'static str {
+    match holds {
+        Holds::Status => "Set `status_source = \"issue\"` under `[github]` to keep status working.",
+        Holds::Fields => "Ticket fields on that project do not work with this token.",
+        Holds::StatusAndFields => {
+            "Set `status_source = \"issue\"` under `[github]` to keep status working. Ticket fields on that project do not work with this token."
+        }
     }
 }
 
@@ -198,6 +239,7 @@ mod tests {
             owner: owner.to_string(),
             number: 3,
             owner_kind,
+            holds: Holds::Status,
         }
     }
 
@@ -245,6 +287,28 @@ mod tests {
             .expect("note names the setting");
         let link_at = text.find("https://").expect("text holds the link");
         assert!(note_at < link_at);
+    }
+
+    #[test]
+    fn a_users_board_holding_status_and_fields_warns_about_both() {
+        let board = Board {
+            holds: Holds::StatusAndFields,
+            ..board("acme", Ok(OwnerKind::User))
+        };
+        let text = TokenPage::new("github.com", "acme", Some(&board)).to_string();
+        assert!(text.contains("status_source = \"issue\""));
+        assert!(text.contains("Ticket fields on that project do not work"));
+    }
+
+    #[test]
+    fn a_users_board_holding_only_fields_does_not_mention_status_source() {
+        let board = Board {
+            holds: Holds::Fields,
+            ..board("acme", Ok(OwnerKind::User))
+        };
+        let text = TokenPage::new("github.com", "acme", Some(&board)).to_string();
+        assert!(!text.contains("status_source"));
+        assert!(text.contains("Ticket fields on that project do not work"));
     }
 
     #[test]

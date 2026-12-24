@@ -67,9 +67,7 @@ pub fn read_query(
             "blockedBy(first: 100) { nodes { id number repository { nameWithOwner } } }".into(),
         );
     }
-    let on_project = places
-        .iter()
-        .any(|p| matches!(p, Place::Project | Place::ProjectField { .. }));
+    let on_project = places.iter().any(|p| p.on_github_project());
     if on_project {
         let common = "field { ... on ProjectV2FieldCommon { id } }";
         issue.push(format!(
@@ -528,9 +526,7 @@ fn split_decls(
     let (own, project): (BTreeMap<_, _>, BTreeMap<_, _>) = decls
         .iter()
         .map(|(name, d)| (name.clone(), d.clone()))
-        .partition(|(_, d)| {
-            !matches!(d.r#where, Some(Place::Project | Place::ProjectField { .. }))
-        });
+        .partition(|(_, d)| !d.r#where.as_ref().is_some_and(Place::on_github_project));
     (own, project)
 }
 

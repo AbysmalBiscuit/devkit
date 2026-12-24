@@ -12,7 +12,7 @@ use devkit_common::{
     tracker::linear,
 };
 use devkit_config::StatusSource;
-use new_token::{Board, TokenPage};
+use new_token::{Board, Holds, TokenPage};
 
 use crate::Provider;
 
@@ -148,10 +148,11 @@ fn github(token: Option<String>, owner: Option<String>, new: bool) -> Result<()>
 fn new_github_token(owner: Option<String>) -> Result<()> {
     let project = github_project();
     let owner = token_owner(owner, &project.repos)?;
-    let board = project.board.map(|(holder, number)| Board {
+    let board = project.board.map(|(holder, number, holds)| Board {
         owner_kind: github::owner_kind(&project.host, &holder).map_err(|e| format!("{e:#}")),
         owner: holder,
         number,
+        holds,
     });
     let page = TokenPage::new(&project.host, &owner, board.as_ref());
     print!("{page}");
@@ -286,24 +287,47 @@ struct GithubProject {
     host: String,
     /// Its repositories on that host.
     repos: Vec<Repo>,
-    /// The owner and number of the project board that holds its issues' status.
-    board: Option<(String, u64)>,
+    /// The owner and number of the `[github] project` board the token must
+    /// reach, with what devkit reads and writes on it.
+    board: Option<(String, u64, Holds)>,
 }
 
 fn github_project() -> GithubProject {
     let cfg = devkit_ports::load::load(None, Path::new(".")).ok();
-    let (forge, gh) = match cfg {
-        Some(l) => (l.config.forge, l.config.github),
+    let (forge, gh, fields) = match cfg {
+        Some(l) => (
+            l.config.forge,
+            l.config.github,
+            l.config.ticket.fields.github,
+        ),
         None => Default::default(),
     };
     let resolved = devkit_common::forge::resolve(&forge, &gh, ".", None);
     let issues_owner = resolved.repos.issues().map(Repo::owner).unwrap_or_default();
+    let on_status = gh.status_source() == StatusSource::Project;
+    let on_fields = fields.values().any(|d| {
+        d.r#where
+            .as_ref()
+            .is_some_and(|place| place.on_github_project())
+    });
+    let holds = match (on_status, on_fields) {
+        (false, false) => None,
+        (true, false) => Some(Holds::Status),
+        (false, true) => Some(Holds::Fields),
+        (true, true) => Some(Holds::StatusAndFields),
+    };
     let board = gh
         .project
         .as_ref()
-        .filter(|_| gh.status_source() == StatusSource::Project)
-        .map(|project| (project.owner_or(issues_owner).to_string(), project.number))
-        .filter(|(owner, _)| !owner.is_empty());
+        .zip(holds)
+        .map(|(project, holds)| {
+            (
+                project.owner_or(issues_owner).to_string(),
+                project.number,
+                holds,
+            )
+        })
+        .filter(|(owner, ..)| !owner.is_empty());
     let host = resolved.repos.github_host().to_string();
     let repos = [resolved.repos.prs(), resolved.repos.issues()]
         .into_iter()

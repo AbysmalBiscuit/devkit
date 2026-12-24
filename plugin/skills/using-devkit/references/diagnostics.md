@@ -39,11 +39,11 @@ The link asks for these permissions:
 | `pull_requests` | write | open, read, and edit pull requests, and request reviewers |
 | `contents` | read | read the branches and commits that a pull request is made of |
 | `statuses` | read | read the commit statuses of a pull request |
-| `organization_projects` | write | move an issue's status on the `[github] project` board |
+| `organization_projects` | write | move an issue's status and write ticket fields on the `[github] project` board |
 
-It asks for `organization_projects` only when `[github] status_source` is `project` and the token's owner is the organization that owns the project. When another organization owns the project, the command says to make a token for that owner too. That token cannot read private issues of another owner, so their status then stops working. No fine-grained token reaches a project that a user account owns. For such a project the command says so first, and `status_source = "issue"` keeps status working.
+It asks for `organization_projects` only when the organization that owns `[github] project` is the token's owner, and the project holds the status or a ticket field. The project holds the status when `[github] status_source` is `project`. It holds a ticket field when a declared field's `where` is `project` or a `project_field`, whatever `status_source` is. When another organization owns the project, the command says to make a token for that owner too. That token cannot read private issues of another owner, so their status and project fields then stop working. No fine-grained token reaches a project that a user account owns. For such a project the command says so first. `status_source = "issue"` keeps status working there, but ticket fields on that project do not work.
 
-GitHub offers no fine-grained permission for its Checks API. `pr list` reads check results together with commit statuses, so GitHub can refuse them to a fine-grained token.
+GitHub offers no fine-grained permission for its Checks API. On a private repository it refuses a fine-grained token the single check runs, but gives their overall result. `pr list`, `ticket dashboard`, and the `ticket.prs` MCP action then show that result, such as `fail (token cannot read single checks)`. They cannot name the failed check, and `[defaults] ignored_checks` has no effect, so a failure in an ignored check still reads as `fix CI`. While the overall result is still running, the action is `await CI -> merge`. Any other GraphQL error still fails the command. On a public repository the token reads every check run.
 
 A stored token limits what devkit itself can do. It does not contain an agent that runs as the same user, because that agent can still run `gh auth token`.
 
